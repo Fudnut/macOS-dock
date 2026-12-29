@@ -26,7 +26,16 @@ A lightweight, native Rust macOS-style Liquid Glass dock and taskbar replacement
   - Hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` without DLL injection or elevation, while reserving your chosen edge (Top, Bottom, Left, or Right) via Win32 `SHAppBarMessage`.
   - Refuses to hide Explorer's taskbar unless the standalone watchdog binary (`macos-dock-guard.exe`) is running out-of-job and confirmed. If `macos-dock.exe` crashes or is terminated in Task Manager, the guard automatically restores Explorer's taskbar and original auto-hide setting within ~1 second.
 
-## Building & Running
+## Download & Install (Windows 11 x64)
+
+Download the latest ready-to-install release from the [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) page:
+
+- **Windows Installer (`macOS-dock-0.1.0-x64.msi`)** — Double-click to install per-user (no admin prompt needed), adds Start Menu & Desktop shortcuts, registers in **Settings → Apps**, and launches automatically.
+- **Portable ZIP (`macOS-dock-0.1.0-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd`.
+
+> **SmartScreen note:** Because these binaries are not yet Authenticode code-signed, Windows SmartScreen may show "Windows protected your PC" on first run — click **More info → Run anyway** (or verify against `SHA256SUMS.txt`).
+
+## Building from Source
 
 Requires Windows 11 (x64), Rust stable (`x86_64-pc-windows-msvc`), and Visual Studio C++ Build Tools / Windows 11 SDK.
 

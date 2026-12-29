@@ -1,0 +1,129 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="macOS Dock for Windows 11"
+           Manufacturer="Fudnut"
+           Version="$(var.Version)"
+           UpgradeCode="9F6C4E8A-4D2B-4A7E-9B13-5C2E7F4A8102"
+           Scope="perUser"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Fudnut/macOS-dock" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Fudnut/macOS-dock" />
+
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch macOS Dock" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+
+    <ui:WixUI Id="WixUI_Minimal" />
+
+    <UI>
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <CustomAction Id="LaunchApplication"
+                  FileRef="MacosDockExe"
+                  ExeCommand=""
+                  Return="asyncNoWait" />
+
+    <CustomAction Id="RestoreTaskbarOnUninstall"
+                  FileRef="MacosDockGuardExe"
+                  ExeCommand="--restore"
+                  Execute="immediate"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="RestoreTaskbarOnUninstall"
+              Before="RemoveFiles"
+              Condition='REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsLocalFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="macOS-dock" />
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="macOS Dock" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainFeature" Title="macOS Dock" Level="1">
+      <ComponentGroupRef Id="AppFiles" />
+      <ComponentRef Id="StartMenuShortcuts" />
+      <ComponentRef Id="DesktopShortcut" />
+    </Feature>
+
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="CoreBinaries" Guid="3E8B4D21-7C12-4F8E-A511-2D9C8F704B01">
+        <RegistryValue Root="HKCU"
+                       Key="Software\Fudnut\macOS-dock"
+                       Name="Installed"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+        <File Id="MacosDockExe" Source="$(var.BinDir)\macos-dock.exe" />
+        <File Id="MacosDockGuardExe" Source="$(var.BinDir)\macos-dock-guard.exe" />
+        <File Id="AppIconFile" Source="$(var.IconPath)" />
+        <File Id="ReadmeFile" Source="$(var.RepoDir)\README.md" />
+        <File Id="LicenseFile" Source="$(var.RepoDir)\LICENSE" />
+        <File Id="NoticesFile" Source="$(var.RepoDir)\THIRD-PARTY-NOTICES.md" />
+        <RemoveFolder Id="CleanupInstallFolder" On="uninstall" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcuts"
+               Directory="ApplicationProgramsFolder"
+               Guid="6B2E9A44-1F3C-4D72-8A19-4C7E2F0A9D02">
+      <Shortcut Id="StartMenuDockShortcut"
+                Name="macOS Dock"
+                Description="Launch macOS Dock for Windows 11"
+                Target="[INSTALLFOLDER]macos-dock.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <Shortcut Id="StartMenuRestoreShortcut"
+                Name="Restore Windows Taskbar"
+                Description="Emergency restore of the native Windows 11 taskbar"
+                Target="[INSTALLFOLDER]macos-dock-guard.exe"
+                Arguments="--restore"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <RemoveFolder Id="CleanupStartMenuFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Fudnut\macOS-dock"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcut"
+               Directory="DesktopFolder"
+               Guid="A1C7E820-9B54-46F1-B231-8E4D3C6B1F03">
+      <Shortcut Id="DesktopDockShortcut"
+                Name="macOS Dock"
+                Description="Launch macOS Dock for Windows 11"
+                Target="[INSTALLFOLDER]macos-dock.exe"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="AppIcon.ico" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Fudnut\macOS-dock"
+                     Name="DesktopShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+  </Package>
+</Wix>
