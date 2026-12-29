@@ -823,7 +823,9 @@ impl DockRenderer {
 
 fn create_d3d11_device() -> Result<ID3D11Device> {
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+    // Prefer WARP for the 2D drawing surface device (immune to GPU TDR resets and much lower RAM;
+    // Windows Composition still hardware-accelerates backdrop blur and surface compositing on the GPU).
+    for driver in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
         let mut device = None;
         let hr = unsafe {
             D3D11CreateDevice(

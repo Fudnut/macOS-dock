@@ -136,15 +136,18 @@ unsafe extern "system" fn settings_wndproc(
                 SetTextColor(hdc, COLORREF(0x001E1E1E));
             }
             return SETTINGS_STATE.with(|s| {
-                s.borrow()
-                    .as_ref()
-                    .map_or(LRESULT(0), |st| LRESULT(st.bg_brush.0 as isize))
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| LRESULT(st.bg_brush.0 as isize)))
+                    .unwrap_or(LRESULT(0))
             });
         }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as usize;
             let notify_hwnd = SETTINGS_STATE.with(|s| {
-                let mut guard = s.borrow_mut();
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return None;
+                };
                 let st = guard.as_mut()?;
                 let mut changed = true;
                 match id {
@@ -203,7 +206,9 @@ unsafe extern "system" fn settings_wndproc(
         }
         WM_HSCROLL => {
             let dock = SETTINGS_STATE.with(|s| {
-                let mut guard = s.borrow_mut();
+                let Ok(mut guard) = s.try_borrow_mut() else {
+                    return None;
+                };
                 let st = guard.as_mut()?;
                 let icon = unsafe { SendMessageW(st.slider_icon, TBM_GETPOS, Some(WPARAM(0)), Some(LPARAM(0))).0 as f32 };
                 let gap = unsafe { SendMessageW(st.slider_gap, TBM_GETPOS, Some(WPARAM(0)), Some(LPARAM(0))).0 as f32 };

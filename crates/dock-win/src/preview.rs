@@ -81,7 +81,9 @@ unsafe extern "system" fn preview_wndproc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let changed = PREVIEW_STATE.with(|s| {
-                let mut st = s.borrow_mut();
+                let Ok(mut st) = s.try_borrow_mut() else {
+                    return false;
+                };
                 let mut hc = None;
                 let mut hclose = None;
                 for (i, c) in st.cards.iter().enumerate() {
@@ -109,7 +111,9 @@ unsafe extern "system" fn preview_wndproc(
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let action = PREVIEW_STATE.with(|s| {
-                let st = s.borrow();
+                let Ok(st) = s.try_borrow() else {
+                    return None;
+                };
                 for c in &st.cards {
                     if pt_in_rect(c.close_rect, x, y) {
                         return Some((true, c.hwnd));
@@ -140,7 +144,9 @@ unsafe extern "system" fn preview_wndproc(
                 let _ = GetClientRect(hwnd, &mut client);
 
                 PREVIEW_STATE.with(|s| {
-                    let st = s.borrow();
+                    let Ok(st) = s.try_borrow() else {
+                        return;
+                    };
                     let bg_rgb = if st.light_theme { 0x00F3F3F3 } else { 0x00242220 };
                     let card_rgb = if st.light_theme { 0x00FFFFFF } else { 0x002E2C2A };
                     let card_hover_rgb = if st.light_theme { 0x00EAEAEA } else { 0x003D3A37 };

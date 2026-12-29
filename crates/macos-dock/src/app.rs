@@ -271,7 +271,7 @@ impl DockApp {
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
-            let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 450, None);
+            let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 250, None);
             let _ = SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
             let _ = SetTimer(Some(hwnd), TIMER_EDGE_SENSOR, 60, None);
         }
@@ -330,6 +330,11 @@ impl DockApp {
         let thickness = self.compute_reserved_thickness();
         self.appbar
             .apply(should_reserve, self.monitor.rect, self.config.edge, thickness);
+
+        // Re-enforce taskbar hide right after SHAppBarMessage, because Explorer may re-show Shell_TrayWnd on ABM_SETPOS.
+        if self.config.hide_windows_taskbar && self.taskbar.is_active() {
+            self.taskbar.re_enforce();
+        }
 
         // 4. Start-with-Windows registry toggle (only write when changed)
         if self.applied_start_with_windows != Some(self.config.start_with_windows) {
@@ -1062,14 +1067,14 @@ impl DockApp {
         }
     }
 
-    fn on_left_up(&mut self, x: f32, y: f32) {
+    fn on_left_up(&mut self, x: f32, y: f32) -> Option<PendingMenu> {
         if let Some(d) = self.drag.take() {
             unsafe {
                 let _ = ReleaseCapture();
             }
             if d.active {
                 self.relayout_and_render(false);
-                return;
+                return None;
             }
         }
 
@@ -1082,7 +1087,11 @@ impl DockApp {
             Some(HitTarget::Volume) | Some(HitTarget::Network) => trigger_quick_settings(),
             Some(HitTarget::Clock) => trigger_notifications_calendar(),
             Some(HitTarget::Settings) => {
-                open_settings_window(self.hwnd, &self.config, self.status.light_theme);
+                return Some(PendingMenu::Settings {
+                    hwnd: self.hwnd,
+                    config: self.config.clone(),
+                    light_theme: self.status.light_theme,
+                });
             }
             Some(HitTarget::TrayIcon(idx)) => {
                 if let Some(entry) = self.tray_icons.get(idx) {
@@ -1098,22 +1107,16 @@ impl DockApp {
                     .cloned()
                     .collect();
                 self.menu_open = true;
-                let picked = show_tray_overflow_menu(self.hwnd, &overflow, screen_x, screen_y);
-                self.menu_open = false;
-                if let Some((oi, is_right)) = picked
-                    && let Some(entry) = overflow.get(oi)
-                {
-                    let kind = if is_right {
-                        TrayClick::RightClick
-                    } else {
-                        TrayClick::LeftClick
-                    };
-                    self.tray_host.click_icon(entry.key, kind, screen_x, screen_y);
-                }
+                return Some(PendingMenu::TrayOverflow {
+                    hwnd: self.hwnd,
+                    overflow,
+                    screen_x,
+                    screen_y,
+                });
             }
             Some(HitTarget::Item(idx)) => {
                 let Some(item) = self.items.get(idx).cloned() else {
-                    return;
+                    return None;
                 };
                 match item {
                     DockItem::App(app) => {
@@ -1140,6 +1143,7 @@ impl DockApp {
             }
             _ => {}
         }
+        None
     }
 
     fn on_left_double_click(&mut self, x: f32, y: f32) {
@@ -1192,7 +1196,7 @@ impl DockApp {
         }
     }
 
-    fn on_right_up(&mut self, x: f32, y: f32) {
+    fn on_right_up(&mut self, x: f32, y: f32) -> Option<PendingMenu> {
         if let Some(ref mut p) = self.preview {
             p.hide();
         }
@@ -1205,96 +1209,109 @@ impl DockApp {
                     self.tray_host
                         .click_icon(entry.key, TrayClick::RightClick, screen_x, screen_y);
                 }
+                None
             }
             Some(HitTarget::Item(idx)) => {
                 let Some(DockItem::App(app)) = self.items.get(idx).cloned() else {
-                    self.show_main_dock_menu(screen_x, screen_y);
-                    return;
+                    self.menu_open = true;
+                    return Some(PendingMenu::Dock {
+                        hwnd: self.hwnd,
+                        config: self.config.clone(),
+                        screen_x,
+                        screen_y,
+                    });
                 };
                 let can_earlier = app.pin_index.is_some_and(|i| i > 0);
                 let can_later = app
                     .pin_index
                     .is_some_and(|i| i + 1 < self.config.pinned_apps.len());
                 self.menu_open = true;
-                let action = show_app_menu(
-                    self.hwnd,
-                    &app,
-                    self.config.edge,
+                Some(PendingMenu::App {
+                    hwnd: self.hwnd,
+                    app,
+                    edge: self.config.edge,
                     can_earlier,
                     can_later,
                     screen_x,
                     screen_y,
-                );
-                self.menu_open = false;
-
-                match action {
-                    Some(AppMenuAction::OpenOrFocus) => {
-                        match decide_left_click(&app, self.foreground_hwnd) {
-                            ClickDecision::Launch(t) => launch(&t),
-                            ClickDecision::Focus(h) | ClickDecision::CycleFocus(h) => focus_window(h),
-                            ClickDecision::Minimize(h) => focus_window(h),
-                            ClickDecision::None => {}
-                        }
-                    }
-                    Some(AppMenuAction::NewInstance) => {
-                        if let Some(ref t) = app.launch {
-                            launch(t);
-                        }
-                    }
-                    Some(AppMenuAction::TogglePin) => {
-                        if let Some(pidx) = app.pin_index {
-                            if pidx < self.config.pinned_apps.len() {
-                                self.config.pinned_apps.remove(pidx);
-                                let _ = self.config.save();
-                            }
-                        } else if let Some(entry) = app_to_pinned_entry(&app) {
-                            self.config.pinned_apps.push(entry);
-                            let _ = self.config.save();
-                        }
-                        self.refresh_windows();
-                        self.relayout_and_render(false);
-                    }
-                    Some(AppMenuAction::MoveEarlier) => {
-                        if let Some(pidx) = app.pin_index
-                            && pidx > 0
-                            && reorder_pins(&mut self.config.pinned_apps, pidx, pidx - 1)
-                        {
-                            let _ = self.config.save();
-                            self.refresh_windows();
-                            self.relayout_and_render(false);
-                        }
-                    }
-                    Some(AppMenuAction::MoveLater) => {
-                        if let Some(pidx) = app.pin_index
-                            && reorder_pins(&mut self.config.pinned_apps, pidx, pidx + 1)
-                        {
-                            let _ = self.config.save();
-                            self.refresh_windows();
-                            self.relayout_and_render(false);
-                        }
-                    }
-                    Some(AppMenuAction::OpenFileLocation) => {
-                        if let Some(ref exe) = app.exe {
-                            open_file_location(&PathBuf::from(exe));
-                        }
-                    }
-                    Some(AppMenuAction::CloseAll) => {
-                        for w in &app.windows {
-                            close_window(w.hwnd);
-                        }
-                    }
-                    None => {}
-                }
+                })
             }
-            _ => self.show_main_dock_menu(screen_x, screen_y),
+            _ => {
+                self.menu_open = true;
+                Some(PendingMenu::Dock {
+                    hwnd: self.hwnd,
+                    config: self.config.clone(),
+                    screen_x,
+                    screen_y,
+                })
+            }
         }
     }
 
-    fn show_main_dock_menu(&mut self, screen_x: i32, screen_y: i32) {
-        self.menu_open = true;
-        let action = show_dock_menu(self.hwnd, &self.config, screen_x, screen_y);
+    fn apply_app_menu_action(&mut self, app: dock_core::model::DockApp, action: Option<AppMenuAction>) {
         self.menu_open = false;
+        match action {
+            Some(AppMenuAction::OpenOrFocus) => {
+                match decide_left_click(&app, self.foreground_hwnd) {
+                    ClickDecision::Launch(t) => launch(&t),
+                    ClickDecision::Focus(h) | ClickDecision::CycleFocus(h) => focus_window(h),
+                    ClickDecision::Minimize(h) => focus_window(h),
+                    ClickDecision::None => {}
+                }
+            }
+            Some(AppMenuAction::NewInstance) => {
+                if let Some(ref t) = app.launch {
+                    launch(t);
+                }
+            }
+            Some(AppMenuAction::TogglePin) => {
+                if let Some(pidx) = app.pin_index {
+                    if pidx < self.config.pinned_apps.len() {
+                        self.config.pinned_apps.remove(pidx);
+                        let _ = self.config.save();
+                    }
+                } else if let Some(entry) = app_to_pinned_entry(&app) {
+                    self.config.pinned_apps.push(entry);
+                    let _ = self.config.save();
+                }
+                self.refresh_windows();
+                self.relayout_and_render(false);
+            }
+            Some(AppMenuAction::MoveEarlier) => {
+                if let Some(pidx) = app.pin_index
+                    && pidx > 0
+                    && reorder_pins(&mut self.config.pinned_apps, pidx, pidx - 1)
+                {
+                    let _ = self.config.save();
+                    self.refresh_windows();
+                    self.relayout_and_render(false);
+                }
+            }
+            Some(AppMenuAction::MoveLater) => {
+                if let Some(pidx) = app.pin_index
+                    && reorder_pins(&mut self.config.pinned_apps, pidx, pidx + 1)
+                {
+                    let _ = self.config.save();
+                    self.refresh_windows();
+                    self.relayout_and_render(false);
+                }
+            }
+            Some(AppMenuAction::OpenFileLocation) => {
+                if let Some(ref exe) = app.exe {
+                    open_file_location(&PathBuf::from(exe));
+                }
+            }
+            Some(AppMenuAction::CloseAll) => {
+                for w in &app.windows {
+                    close_window(w.hwnd);
+                }
+            }
+            None => {}
+        }
+    }
 
+    fn apply_dock_menu_action(&mut self, action: Option<DockMenuAction>) -> Option<PendingMenu> {
+        self.menu_open = false;
         let mut changed = false;
         match action {
             Some(DockMenuAction::SetEdge(e)) => {
@@ -1334,7 +1351,11 @@ impl DockApp {
             }
             Some(DockMenuAction::OpenTaskManager) => open_task_manager(),
             Some(DockMenuAction::OpenSettings) => {
-                open_settings_window(self.hwnd, &self.config, self.status.light_theme);
+                return Some(PendingMenu::Settings {
+                    hwnd: self.hwnd,
+                    config: self.config.clone(),
+                    light_theme: self.status.light_theme,
+                });
             }
             Some(DockMenuAction::QuitAndRestore) => {
                 unsafe {
@@ -1350,6 +1371,7 @@ impl DockApp {
             self.refresh_windows();
             self.relayout_and_render(true);
         }
+        None
     }
 
     fn on_drop_files(&mut self, hdrop: HDROP) {
@@ -1378,6 +1400,108 @@ impl DockApp {
                 self.refresh_windows();
                 self.relayout_and_render(false);
             }
+        }
+    }
+}
+
+/// Deferred modal menu / window request executed AFTER dropping the `APP_CELL` borrow
+/// so nested Win32 messages during `TrackPopupMenuEx` can never trigger `RefCell` re-entrancy.
+enum PendingMenu {
+    App {
+        hwnd: HWND,
+        app: dock_core::model::DockApp,
+        edge: DockEdge,
+        can_earlier: bool,
+        can_later: bool,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    Dock {
+        hwnd: HWND,
+        config: DockConfig,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    TrayOverflow {
+        hwnd: HWND,
+        overflow: Vec<TrayIconEntry>,
+        screen_x: i32,
+        screen_y: i32,
+    },
+    Settings {
+        hwnd: HWND,
+        config: DockConfig,
+        light_theme: bool,
+    },
+}
+
+fn run_pending_menu(pending: PendingMenu) {
+    match pending {
+        PendingMenu::App {
+            hwnd,
+            app,
+            edge,
+            can_earlier,
+            can_later,
+            screen_x,
+            screen_y,
+        } => {
+            let action = show_app_menu(hwnd, &app, edge, can_earlier, can_later, screen_x, screen_y);
+            APP_CELL.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(dock) = guard.as_mut()
+                {
+                    dock.apply_app_menu_action(app, action);
+                }
+            });
+        }
+        PendingMenu::Dock {
+            hwnd,
+            config,
+            screen_x,
+            screen_y,
+        } => {
+            let action = show_dock_menu(hwnd, &config, screen_x, screen_y);
+            let next = APP_CELL.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().and_then(|d| d.apply_dock_menu_action(action)))
+            });
+            if let Some(n) = next {
+                run_pending_menu(n);
+            }
+        }
+        PendingMenu::TrayOverflow {
+            hwnd,
+            overflow,
+            screen_x,
+            screen_y,
+        } => {
+            let picked = show_tray_overflow_menu(hwnd, &overflow, screen_x, screen_y);
+            APP_CELL.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(dock) = guard.as_mut()
+                {
+                    dock.menu_open = false;
+                    if let Some((oi, is_right)) = picked
+                        && let Some(entry) = overflow.get(oi)
+                    {
+                        let kind = if is_right {
+                            TrayClick::RightClick
+                        } else {
+                            TrayClick::LeftClick
+                        };
+                        dock.tray_host.click_icon(entry.key, kind, screen_x, screen_y);
+                    }
+                }
+            });
+        }
+        PendingMenu::Settings {
+            hwnd,
+            config,
+            light_theme,
+        } => {
+            open_settings_window(hwnd, &config, light_theme);
         }
     }
 }
@@ -1430,13 +1554,16 @@ unsafe extern "system" fn dock_wndproc(
 ) -> LRESULT {
     // Check registered TaskbarCreated broadcast (Explorer restarted).
     let is_taskbar_created = APP_CELL.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .is_some_and(|a| a.taskbar_created_msg != 0 && msg == a.taskbar_created_msg)
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.taskbar_created_msg != 0 && msg == a.taskbar_created_msg))
+            .unwrap_or(false)
     });
     if is_taskbar_created {
         APP_CELL.with(|cell| {
-            if let Some(app) = cell.borrow_mut().as_mut() {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(app) = guard.as_mut()
+            {
                 app.taskbar.re_enforce();
                 app.apply_shell_integrations();
                 app.relayout_and_render(true);
@@ -1456,9 +1583,9 @@ unsafe extern "system" fn dock_wndproc(
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
             let hit = APP_CELL.with(|cell| {
-                cell.borrow()
-                    .as_ref()
-                    .and_then(|app| app.hit_test_local(pt.x as f32, pt.y as f32))
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().and_then(|app| app.hit_test_local(pt.x as f32, pt.y as f32)))
             });
             if hit.is_some() {
                 LRESULT(HTCLIENT as isize)
@@ -1469,7 +1596,9 @@ unsafe extern "system" fn dock_wndproc(
         WM_MOUSEMOVE => {
             let (x, y) = unpack_xy(lparam);
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_mouse_move(x, y);
                 }
             });
@@ -1477,7 +1606,9 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_MOUSELEAVE => {
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_mouse_leave();
                 }
             });
@@ -1486,7 +1617,9 @@ unsafe extern "system" fn dock_wndproc(
         WM_LBUTTONDOWN => {
             let (x, y) = unpack_xy(lparam);
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_left_down(x, y);
                 }
             });
@@ -1494,17 +1627,22 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_LBUTTONUP => {
             let (x, y) = unpack_xy(lparam);
-            APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.on_left_up(x, y);
-                }
+            let pending = APP_CELL.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().and_then(|app| app.on_left_up(x, y)))
             });
+            if let Some(p) = pending {
+                run_pending_menu(p);
+            }
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
             let (x, y) = unpack_xy(lparam);
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_left_double_click(x, y);
                 }
             });
@@ -1513,7 +1651,9 @@ unsafe extern "system" fn dock_wndproc(
         WM_MBUTTONDOWN => {
             let (x, y) = unpack_xy(lparam);
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_middle_down(x, y);
                 }
             });
@@ -1521,11 +1661,14 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_RBUTTONUP => {
             let (x, y) = unpack_xy(lparam);
-            APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.on_right_up(x, y);
-                }
+            let pending = APP_CELL.with(|cell| {
+                cell.try_borrow_mut()
+                    .ok()
+                    .and_then(|mut g| g.as_mut().and_then(|app| app.on_right_up(x, y)))
             });
+            if let Some(p) = pending {
+                run_pending_menu(p);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -1538,7 +1681,9 @@ unsafe extern "system" fn dock_wndproc(
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_mouse_wheel(delta, pt.x as f32, pt.y as f32);
                 }
             });
@@ -1546,7 +1691,9 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_DROPFILES => {
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.on_drop_files(HDROP(wparam.0 as *mut _));
                 }
             });
@@ -1554,7 +1701,9 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_TRAY_UPDATED => {
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.tray_icons = app.tray_host.snapshot();
                     app.relayout_and_render(false);
                 }
@@ -1564,7 +1713,9 @@ unsafe extern "system" fn dock_wndproc(
         WM_SETTINGS_CHANGED => {
             if let Some(updated) = take_updated_config() {
                 APP_CELL.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut()
+                    {
                         app.config = updated;
                         let _ = app.config.save();
                         if !app.config.auto_hide {
@@ -1581,7 +1732,9 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_SETTINGS_REIMPORT_PINS => {
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     app.config.pinned_apps = import_windows_taskbar_pins();
                     app.config.pins_imported = true;
                     let _ = app.config.save();
@@ -1600,7 +1753,9 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_TIMER => {
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     match wparam.0 {
                         TIMER_ANIM => app.on_anim_tick(),
                         TIMER_EDGE_SENSOR => app.on_edge_sensor_tick(),
@@ -1624,7 +1779,9 @@ unsafe extern "system" fn dock_wndproc(
         }
         WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_APPBAR_NOTIFY => {
             APP_CELL.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
                     if let Some(mon) = primary_monitor() {
                         app.monitor = mon;
                     }
@@ -1639,7 +1796,9 @@ unsafe extern "system" fn dock_wndproc(
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 APP_CELL.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut()
+                    {
                         app.shutdown();
                     }
                 });

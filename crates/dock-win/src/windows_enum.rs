@@ -5,7 +5,9 @@ use std::ffi::c_void;
 use dock_core::geometry::Rect;
 use dock_core::model::RunningWindow;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -14,7 +16,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
     GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
-    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+    IsZoomed, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -227,20 +229,28 @@ pub fn is_fullscreen_on_monitor(monitor: Rect) -> bool {
         if is_ignored_shell_class(&class) {
             return false;
         }
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let has_chrome = (style & WS_CAPTION.0 == WS_CAPTION.0) || (style & WS_THICKFRAME.0 != 0);
+        // Never treat a normal maximized desktop window (Chrome, VS Code, Electron, Explorer) as fullscreen.
+        if IsZoomed(fg).as_bool() && has_chrome {
+            return false;
+        }
+        // Prefer DWM's actual visible extended frame bounds (excludes invisible -8px resize shadows).
         let mut r = RECT::default();
-        if GetWindowRect(fg, &mut r).is_err() {
+        let got_frame = DwmGetWindowAttribute(
+            fg,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast::<c_void>(),
+            size_of::<RECT>() as u32,
+        )
+        .is_ok();
+        if !got_frame && GetWindowRect(fg, &mut r).is_err() {
             return false;
         }
         let covers = r.left <= monitor.left
             && r.top <= monitor.top
             && r.right >= monitor.right
             && r.bottom >= monitor.bottom;
-        if !covers {
-            return false;
-        }
-        // A borderless fullscreen app lacks normal titlebar+sizing chrome, or covers the entire monitor.
-        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
-        let has_chrome = (style & WS_CAPTION.0 == WS_CAPTION.0) && (style & WS_THICKFRAME.0 != 0);
-        !has_chrome || (r.right - r.left >= monitor.width() && r.bottom - r.top >= monitor.height())
+        covers && !has_chrome
     }
 }

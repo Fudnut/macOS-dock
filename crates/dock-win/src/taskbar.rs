@@ -226,12 +226,15 @@ pub fn emergency_restore_all(state_dir: &Path) {
     ShellStateFile::clear_in(state_dir);
 }
 
-/// Installs a global panic hook that restores the Windows taskbar before unwinding.
+/// Installs a global panic hook that logs the panic and restores the Windows taskbar before unwinding.
 pub fn install_panic_restore() {
     PANIC_HOOK_ONCE.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            emergency_restore_all(&DockConfig::config_dir());
+            let dir = DockConfig::config_dir();
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("crash.log"), format!("PANIC: {info}\n"));
+            emergency_restore_all(&dir);
             prev(info);
         }));
     });
@@ -420,11 +423,27 @@ impl TaskbarController {
         // 4. Enable Explorer auto-hide so Explorer releases its bottom strip, freeing all 4 edges.
         if self.original_autohide != Some(true) {
             set_explorer_autohide(true);
+            // Give Explorer a brief moment to finish its auto-hide state transition so it doesn't
+            // immediately re-show Shell_TrayWnd right after we hide it.
+            std::thread::sleep(Duration::from_millis(120));
         }
 
-        // 5. Hide every Explorer taskbar window.
+        // 5. Hide every Explorer taskbar window and verify Explorer processed the hide.
+        let bars = find_explorer_taskbars();
         for bar in &bars {
             set_window_visibility(bar.hwnd, false);
+        }
+        for _ in 0..8 {
+            if bars
+                .iter()
+                .all(|b| unsafe { !IsWindowVisible(b.hwnd).as_bool() })
+            {
+                break;
+            }
+            for bar in &bars {
+                set_window_visibility(bar.hwnd, false);
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
 
         self.hidden_records = records;
