@@ -332,7 +332,7 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
         let _ = RegisterClassW(&cls);
 
         let client_w = dp(520);
-        let client_h = dp(608);
+        let client_h = dp(636);
         let win_style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let mut adj = RECT {
             left: 0,
@@ -354,11 +354,12 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
             (220, 140)
         };
 
+        let title_w = to_wide(&format!("macOS Dock Settings — v{}", env!("CARGO_PKG_VERSION")));
         // Create hidden first so controls & SETTINGS_STATE are fully ready before first paint!
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("MacosDockSettingsWindow"),
-            w!("macOS Dock Settings"),
+            PCWSTR(title_w.as_ptr()),
             win_style,
             pos_x,
             pos_y,
@@ -522,6 +523,15 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
         // --- Action Buttons ---
         make_ctrl("BUTTON", "Re-import Windows Taskbar Pins", WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, 16, 562, 238, 34, ID_BTN_REIMPORT, false);
         make_ctrl("BUTTON", "Restore Taskbar && Quit", WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, 266, 562, 238, 34, ID_BTN_QUIT, false);
+
+        // --- Version & Build Footer ---
+        let ver_text = format!(
+            "macOS Dock v{}  •  {}",
+            env!("CARGO_PKG_VERSION"),
+            env!("DOCK_BUILD_LABEL")
+        );
+        // SS_CENTER = 0x0001
+        make_ctrl("STATIC", &ver_text, WINDOW_STYLE(0x0001), 16, 606, 488, 20, 0, false);
 
         SETTINGS_STATE.with(|s| {
             *s.borrow_mut() = Some(SettingsWindowState {

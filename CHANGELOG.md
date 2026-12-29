@@ -2,6 +2,14 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.8] - 2026-12-30
+
+### Added
+- **Version & Build Number in Settings (`crates/macos-dock/build.rs`, `crates/macos-dock/src/settings_ui.rs`):** Displays the exact version (`v0.1.8`) in the Settings title bar and the version + build number footer at the bottom of the Settings window.
+
+### Fixed
+- **Taskbar Guard & Windows 11 Search Input Box Inside Desktop/MSI Job Objects (`crates/dock-guard/src/main.rs`, `crates/dock-win/src/taskbar.rs`):** On Windows 11, normal desktop processes (including `explorer.exe` and apps launched from the MSI installer or `CREATE_BREAKAWAY_FROM_JOB`) sit inside a benign outer desktop/PCA job without `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Updated `can_watch_independently()` to inspect active job limits via `QueryInformationJobObject`—still refusing to arm (fail-closed) inside any `KILL_ON_JOB_CLOSE` or unqueryable job while allowing the guard to arm normally on Windows 11 so Explorer's taskbar hides cleanly and `SearchboxTaskbarMode` switches to `1` for the full top Search input field (also re-enforced in `re_enforce()`).
+
 ## [0.1.7] - 2026-12-30
 
 ### Fixed

@@ -580,6 +580,9 @@ impl TaskbarController {
                 changed = true;
             }
         }
+        if self.original_searchbox_mode.is_some() && get_searchbox_taskbar_mode() != Some(1) {
+            set_searchbox_taskbar_mode(1);
+        }
         if changed {
             let records: Vec<HiddenWindowRecord> = bars
                 .iter()

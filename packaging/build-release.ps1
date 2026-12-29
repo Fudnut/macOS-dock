@@ -1,6 +1,6 @@
 param(
     [ValidatePattern('\A[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,5}\z')]
-    [string]$Version = '0.1.7',
+    [string]$Version = '0.1.8',
     [switch]$SkipCargoBuild,
     [ValidatePattern('\A[0-9a-fA-F]{40}\z')]
     [string]$CertificateThumbprint,

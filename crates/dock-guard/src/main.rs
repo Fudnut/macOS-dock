@@ -15,7 +15,10 @@ use std::time::Duration;
 use dock_core::config::DockConfig;
 use dock_core::guard_state::{ShellStateFile, is_taskbar_class};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
-use windows::Win32::System::JobObjects::IsProcessInJob;
+use windows::Win32::System::JobObjects::{
+    IsProcessInJob, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject,
+};
 use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
@@ -270,16 +273,47 @@ fn restore_all(state_dir: &Path) {
     ShellStateFile::clear_in(state_dir);
 }
 
+fn job_limits_allow_independent_watch(limit_flags: u32) -> bool {
+    (limit_flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.0) == 0
+}
+
 fn can_watch_independently() -> bool {
     let mut in_job = BOOL::default();
-    unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut in_job).is_ok() && !in_job.as_bool() }
+    let cur = unsafe { GetCurrentProcess() };
+    if unsafe { IsProcessInJob(cur, None, &mut in_job) }.is_err() {
+        return false;
+    }
+    if !in_job.as_bool() {
+        return true;
+    }
+    // Windows 11 places normal desktop processes (including explorer.exe and processes spawned
+    // with CREATE_BREAKAWAY_FROM_JOB) inside a benign outer desktop/PCA job without
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE. Refuse to arm if the active job terminates processes
+    // on close or cannot be queried.
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    let mut ret_len = 0u32;
+    let queried = unsafe {
+        QueryInformationJobObject(
+            None,
+            JobObjectExtendedLimitInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            Some(&mut ret_len),
+        )
+    };
+    if queried.is_err() {
+        return false;
+    }
+    job_limits_allow_independent_watch(info.BasicLimitInformation.LimitFlags.0)
 }
 
 #[test]
 fn guard_refuses_to_arm_inside_a_job() {
-    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+    use windows::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
+    };
 
-    // Only put a disposable test process in the job, never the test runner.
+    // Only put a disposable test process in the kill-on-close job, never the test runner.
     const CHILD: &str = "MACOS_DOCK_TEST_JOB_CHILD";
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
@@ -292,8 +326,67 @@ fn guard_refuses_to_arm_inside_a_job() {
     }
     unsafe {
         let job = CreateJobObjectW(None, None).unwrap();
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const limits).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .unwrap();
         AssignProcessToJobObject(job, GetCurrentProcess()).unwrap();
         assert!(!can_watch_independently());
+        // Don't close a KILL_ON_JOB_CLOSE job that owns the current test child before exiting.
+        let _ = job;
+    }
+}
+
+#[test]
+fn guard_allows_benign_non_kill_job_limits() {
+    use windows::Win32::System::JobObjects::{CreateJobObjectW, SetInformationJobObject};
+
+    assert!(job_limits_allow_independent_watch(0));
+    assert!(job_limits_allow_independent_watch(0x1800)); // Windows 11 desktop/PCA job
+    assert!(!job_limits_allow_independent_watch(0x2000));
+    assert!(!job_limits_allow_independent_watch(0x2800));
+
+    unsafe {
+        let job = CreateJobObjectW(None, None).unwrap();
+        let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        let mut ret_len = 0u32;
+        QueryInformationJobObject(
+            Some(job),
+            JobObjectExtendedLimitInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            Some(&mut ret_len),
+        )
+        .unwrap();
+        assert!(job_limits_allow_independent_watch(
+            info.BasicLimitInformation.LimitFlags.0
+        ));
+
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+        .unwrap();
+        let mut queried = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        QueryInformationJobObject(
+            Some(job),
+            JobObjectExtendedLimitInformation,
+            (&raw mut queried).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            Some(&mut ret_len),
+        )
+        .unwrap();
+        assert!(!job_limits_allow_independent_watch(
+            queried.BasicLimitInformation.LimitFlags.0
+        ));
         CloseHandle(job).unwrap();
     }
 }
