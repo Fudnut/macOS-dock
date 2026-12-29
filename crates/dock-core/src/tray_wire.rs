@@ -12,6 +12,10 @@ pub const DW_ICON_RECT: usize = 3;
 /// Magic signature at offset 0 of `TRAYNOTIFYDATAW`.
 pub const NOTIFY_SIGNATURE: u32 = 0x3475_3423;
 
+const NOTIFY_PACKET_SIZE: usize = 8 + 956;
+/// Windows 11 can append 520 bytes without changing the inner cbSize.
+pub const EXTENDED_NOTIFY_PACKET_SIZE: usize = NOTIFY_PACKET_SIZE + 520;
+
 /// `Shell_NotifyIcon` message actions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Nim {
@@ -109,14 +113,18 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
     }
     // The Windows 11 wire structure always uses 32-bit handles. Older callers
     // can specify their original 32/64-bit NOTIFYICONDATAW version in cbSize.
-    let size = match read_u32(data, 8)? {
+    let cb_size = read_u32(data, 8)?;
+    let size = match cb_size {
         152 | 168 => 152,
         936 => 936,
         952 => 952,
         956 | 968 | 976 => 956,
         _ => return None,
     };
-    if data.len() != 8 + 956 && data.len() != 8 + size {
+    if data.len() != NOTIFY_PACKET_SIZE
+        && data.len() != 8 + size
+        && !(data.len() == EXTENDED_NOTIFY_PACKET_SIZE && cb_size == 956)
+    {
         return None;
     }
     let action = Nim::from_u32(read_u32(data, 4)?)?;
@@ -310,6 +318,26 @@ mod tests {
         assert_eq!(pkt.hicon, Some(0xBEEF));
         assert_eq!(pkt.tip.as_deref(), Some("Discord"));
         assert_eq!(pkt.key(), TrayKey::HwndUid(0x0001_0203, 7));
+    }
+
+    #[test]
+    fn accepts_windows_11_extended_tray_packets_only_at_the_exact_length() {
+        // Shell_NotifyIconW sends a 956-byte structure in a 1484-byte WM_COPYDATA.
+        let mut data = [0u8; 1485];
+        for (i, word) in [NOTIFY_SIGNATURE, 0, 956, 0x1234, 1, 7, 0x8001, 0x1002b]
+            .into_iter()
+            .enumerate()
+        {
+            data[4 * i..4 * i + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let packet = parse_notify_icon(&data[..1484]).unwrap();
+        assert_eq!(packet.hicon, Some(0x1002b));
+        assert_eq!(packet.callback_message, Some(0x8001));
+        assert_eq!(parse_notify_icon(&data[..964]), Some(packet));
+        assert!(parse_notify_icon(&data[..1483]).is_none());
+        assert!(parse_notify_icon(&data).is_none());
+        data[8..12].copy_from_slice(&152u32.to_le_bytes());
+        assert!(parse_notify_icon(&data[..1484]).is_none());
     }
 
     #[test]

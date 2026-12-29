@@ -2,6 +2,12 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.7] - 2026-12-30
+
+### Fixed
+- Restored app icons and the overflow arrow on Windows 11 systems that send extended tray messages. Version 0.1.6 rejected these messages before the dock could display the icons.
+- Kept the tray message and window ownership checks. The arrow appears when more than six visible app icons are available.
+
 ## [0.1.6] - 2026-12-30
 
 ### Security and reliability

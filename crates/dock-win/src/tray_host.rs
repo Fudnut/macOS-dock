@@ -12,8 +12,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use dock_core::tray_wire::{
-    DW_APPBAR, DW_ICON_RECT, DW_NOTIFY_ICON, Nim, NotifyIconPacket, TrayClick, TrayKey,
-    build_click_callbacks, parse_notify_icon,
+    DW_APPBAR, DW_ICON_RECT, DW_NOTIFY_ICON, EXTENDED_NOTIFY_PACKET_SIZE, Nim, NotifyIconPacket,
+    TrayClick, TrayKey, build_click_callbacks, parse_notify_icon,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -266,7 +266,7 @@ unsafe extern "system" fn tray_proxy_wndproc(
             let Some(cds) = (unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() }) else {
                 return LRESULT(0);
             };
-            if cds.lpData.is_null() || !(1..=964).contains(&cds.cbData) {
+            if cds.lpData.is_null() || !(1..=EXTENDED_NOTIFY_PACKET_SIZE).contains(&(cds.cbData as usize)) {
                 return LRESULT(0);
             }
             let bytes = unsafe {
