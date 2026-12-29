@@ -154,7 +154,7 @@ unsafe extern "system" fn settings_wndproc(
                 SetBkColor(hdc, BG_COLOR);
                 SetTextColor(hdc, TEXT_COLOR);
             }
-            return current_bg_brush();
+            current_bg_brush()
         }
         WM_CTLCOLORBTN => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
@@ -163,10 +163,10 @@ unsafe extern "system" fn settings_wndproc(
                 SetBkColor(hdc, BG_COLOR);
                 SetTextColor(hdc, TEXT_COLOR);
             }
-            return current_bg_brush();
+            current_bg_brush()
         }
         WM_COMMAND => {
-            let id = (wparam.0 & 0xFFFF) as usize;
+            let id = wparam.0 & 0xFFFF;
             let notify_hwnd = SETTINGS_STATE.with(|s| {
                 let Ok(mut guard) = s.try_borrow_mut() else {
                     return None;

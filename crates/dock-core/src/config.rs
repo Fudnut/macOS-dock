@@ -144,17 +144,23 @@ impl DockConfig {
         dir.join("config.toml")
     }
 
-    pub fn load_from(dir: &Path) -> Self {
+    pub fn load_from(dir: &Path) -> Result<Self, String> {
         let path = Self::config_path_in(dir);
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            return Self::default();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(format!("Cannot read {} ({e})", path.display())),
         };
-        let mut cfg: Self = toml::from_str(&raw).unwrap_or_default();
+        let mut cfg: Self = toml::from_str(&raw)
+            .map_err(|_| format!("Invalid settings in {}", path.display()))?;
+        if !cfg.icon_size.is_finite() || !cfg.edge_gap.is_finite() || !cfg.corner_radius.is_finite() {
+            return Err(format!("Invalid dimensions in {}", path.display()));
+        }
         cfg.sanitize();
-        cfg
+        Ok(cfg)
     }
 
-    pub fn load() -> Self {
+    pub fn load() -> Result<Self, String> {
         Self::load_from(&Self::config_dir())
     }
 
@@ -166,13 +172,7 @@ impl DockConfig {
         let path = Self::config_path_in(dir);
         let tmp = dir.join("config.toml.tmp");
         std::fs::write(&tmp, text).map_err(|e| format!("write temp config: {e}"))?;
-        std::fs::rename(&tmp, &path).or_else(|_| {
-            std::fs::copy(&tmp, &path)
-                .map(|_| ())
-                .inspect(|_| {
-                    let _ = std::fs::remove_file(&tmp);
-                })
-        }).map_err(|e| format!("replace config: {e}"))
+        std::fs::rename(&tmp, &path).map_err(|e| format!("replace config: {e}"))
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -209,9 +209,27 @@ mod tests {
             icon_index: 0,
         });
         cfg.save_to(&dir).expect("save config");
-        let loaded = DockConfig::load_from(&dir);
+        let loaded = DockConfig::load_from(&dir).expect("load config");
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_missing_config_uses_defaults() {
+        let dir = std::env::temp_dir().join(format!("dock-invalid-config-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = DockConfig::config_path_in(&dir);
+        assert_eq!(DockConfig::load_from(&dir).unwrap(), DockConfig::default());
+        std::fs::create_dir(&path).unwrap();
+        assert!(DockConfig::load_from(&dir).is_err());
+        std::fs::remove_dir(&path).unwrap();
+        for raw in ["pinned_apps = [", "icon_size = nan"] {
+            std::fs::write(&path, raw).unwrap();
+            assert!(DockConfig::load_from(&dir).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]

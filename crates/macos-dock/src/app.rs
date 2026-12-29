@@ -178,6 +178,10 @@ fn spawn_recycle_bin_poller(
     let _ = std::thread::Builder::new()
         .name("macos-dock-bin-poller".into())
         .spawn(move || {
+            let Ok(_com) = dock_win::initialize_com() else {
+                log::warn!("Could not initialize COM for Recycle Bin monitoring");
+                return;
+            };
             let mut last = false;
             loop {
                 let now_full = is_recycle_bin_full();
@@ -218,7 +222,16 @@ impl DockApp {
         style_override: Option<DockStyle>,
         disable_hide_taskbar: bool,
     ) -> Result<()> {
-        let mut config = DockConfig::load();
+        let mut config = DockConfig::load().map_err(|reason| {
+            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MessageBoxW};
+            let message = dock_win::to_wide(&format!(
+                "{reason}\n\nYour settings were left unchanged. Repair or rename the file and restart the dock."
+            ));
+            unsafe {
+                MessageBoxW(None, windows::core::PCWSTR(message.as_ptr()), w!("macOS-dock"), MB_ICONWARNING);
+            }
+            anyhow::Error::msg(reason)
+        })?;
         if let Some(e) = edge_override {
             config.edge = e;
         }
@@ -229,7 +242,8 @@ impl DockApp {
             config.hide_windows_taskbar = false;
         }
 
-        if !config.pins_imported || config.pinned_apps.is_empty() {
+        let _com = dock_win::initialize_com().context("Initialize shell COM apartment")?;
+        if !config.pins_imported && config.pinned_apps.is_empty() {
             config.pinned_apps = import_windows_taskbar_pins();
             config.pins_imported = true;
             let _ = config.save();
@@ -421,10 +435,10 @@ impl DockApp {
         }
 
         // 4. Start-with-Windows registry toggle (only write when changed)
-        if self.applied_start_with_windows != Some(self.config.start_with_windows) {
-            if set_start_with_windows(self.config.start_with_windows).is_ok() {
-                self.applied_start_with_windows = Some(self.config.start_with_windows);
-            }
+        if self.applied_start_with_windows != Some(self.config.start_with_windows)
+            && set_start_with_windows(self.config.start_with_windows).is_ok()
+        {
+            self.applied_start_with_windows = Some(self.config.start_with_windows);
         }
     }
 
@@ -1498,9 +1512,7 @@ impl DockApp {
                 self.relayout_and_render(false);
             }
             Some(HitTarget::Item(idx)) => {
-                let Some(item) = self.items.get(idx).cloned() else {
-                    return None;
-                };
+                let item = self.items.get(idx).cloned()?;
                 match item {
                     DockItem::App(app) => {
                         match decide_left_click(&app, self.foreground_hwnd) {
@@ -1795,7 +1807,7 @@ impl DockApp {
 enum PendingMenu {
     App {
         hwnd: HWND,
-        app: dock_core::model::DockApp,
+        app: Box<dock_core::model::DockApp>,
         edge: DockEdge,
         can_earlier: bool,
         can_later: bool,
@@ -1831,7 +1843,7 @@ fn run_pending_menu(pending: PendingMenu) {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(dock) = guard.as_mut()
                 {
-                    dock.apply_app_menu_action(app, action);
+                    dock.apply_app_menu_action(*app, action);
                 }
             });
         }

@@ -9,6 +9,7 @@
 //! 4. Unconditionally restores taskbars and original auto-hide state on Drop, panic, or crash.
 
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -18,20 +19,22 @@ use std::time::Duration;
 
 use dock_core::config::DockConfig;
 use dock_core::guard_state::{HiddenWindowRecord, ShellStateFile, is_taskbar_class};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
     RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
 };
 use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
+    EnumWindows, FindWindowExW, GetClassNameW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
     SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, WM_SETTINGCHANGE,
 };
@@ -45,14 +48,6 @@ static GUARD_SEQ: AtomicU32 = AtomicU32::new(1);
 static PANIC_HOOK_ONCE: Once = Once::new();
 
 pub const GUARD_EXE_NAME: &str = "macos-dock-guard.exe";
-
-fn explorer_exe_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("explorer.exe")
-}
 
 pub fn runs_windows_explorer(pid: u32) -> bool {
     if pid == 0 {
@@ -76,8 +71,7 @@ pub fn runs_windows_explorer(pid: u32) -> bool {
         }
         PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
     };
-    path.as_os_str()
-        .eq_ignore_ascii_case(explorer_exe_path().as_os_str())
+    crate::explorer_path().is_some_and(|exe| path.as_os_str().eq_ignore_ascii_case(exe.as_os_str()))
 }
 
 pub fn process_start_time(pid: u32) -> Option<u64> {
@@ -148,10 +142,17 @@ pub fn find_explorer_taskbars() -> Vec<ExplorerTaskbarWindow> {
 
 /// Returns Explorer's primary `Shell_TrayWnd` HWND (ignoring any proxy `Shell_TrayWnd`).
 pub fn find_explorer_primary_tray() -> Option<HWND> {
-    find_explorer_taskbars()
-        .into_iter()
-        .find(|w| w.class == "Shell_TrayWnd")
-        .map(|w| w.hwnd)
+    // Tray notifications can be frequent. Only query matching top-level windows.
+    let mut after = None;
+    while let Ok(hwnd) = unsafe { FindWindowExW(None, after, windows::core::w!("Shell_TrayWnd"), None) } {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if runs_windows_explorer(pid) {
+            return Some(hwnd);
+        }
+        after = Some(hwnd);
+    }
+    None
 }
 
 fn get_explorer_autohide() -> Option<bool> {
@@ -396,10 +397,19 @@ impl TaskbarController {
         let (ready_event, stop_event) = unsafe {
             let r = CreateEventW(None, true, false, PCWSTR(ready_w.as_ptr()))
                 .map_err(|e| format!("create ready event: {e}"))?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(r);
+                return Err("guard ready event already exists".into());
+            }
             let s = CreateEventW(None, true, false, PCWSTR(stop_w.as_ptr())).map_err(|e| {
                 let _ = CloseHandle(r);
                 format!("create stop event: {e}")
             })?;
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                let _ = CloseHandle(r);
+                let _ = CloseHandle(s);
+                return Err("guard stop event already exists".into());
+            }
             (r, s)
         };
 
@@ -441,16 +451,18 @@ impl TaskbarController {
             },
         };
 
-        let wait = unsafe { WaitForSingleObject(ready_event, 3000) };
+        // A guard confined to a job exits without arming. Stop waiting as soon as it exits.
+        let handles = [ready_event, HANDLE(child.as_raw_handle())];
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, 3000) };
         unsafe {
             let _ = CloseHandle(ready_event);
         }
-        if wait != WAIT_OBJECT_0 {
+        if wait != WAIT_OBJECT_0 || !matches!(child.try_wait(), Ok(None)) {
             let _ = child.kill();
             unsafe {
                 let _ = CloseHandle(stop_event);
             }
-            return Err("macos-dock-guard.exe did not confirm ready within 3s".into());
+            return Err("macos-dock-guard.exe could not confirm independent recovery".into());
         }
 
         Ok(RunningGuard { child, stop_event })

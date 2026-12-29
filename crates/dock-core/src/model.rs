@@ -75,7 +75,7 @@ impl DockApp {
 /// One visual item in the middle dock strip.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DockItem {
-    App(DockApp),
+    App(Box<DockApp>),
     Separator,
     Place(Place),
 }
@@ -99,13 +99,6 @@ impl DockItem {
 
 fn norm_exe(path: &str) -> String {
     path.trim().to_ascii_lowercase()
-}
-
-fn exe_stem(path: &str) -> String {
-    let p = PathBuf::from(path);
-    p.file_stem()
-        .map(|s| s.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default()
 }
 
 fn pretty_exe_name(path: &str) -> String {
@@ -156,31 +149,19 @@ impl PinnedEntry {
     }
 
     pub fn matches_window(&self, win: &RunningWindow) -> bool {
-        if let (Some(pa), Some(wa)) = (&self.aumid, &win.aumid)
-            && pa.eq_ignore_ascii_case(wa)
-        {
-            return true;
+        let pin_id = self.aumid.as_deref().or(match &self.kind {
+            PinnedKind::Packaged { aumid } => Some(aumid.as_str()),
+            _ => None,
+        });
+        if let (Some(pa), Some(wa)) = (pin_id, &win.aumid) {
+            return !pa.is_empty() && pa.eq_ignore_ascii_case(wa);
         }
-        // Windows 11's pinned File Explorer shortcut carries AUMID "Microsoft.Windows.Explorer"
-        // without an `exe` field, while running File Explorer folder windows report `explorer.exe`.
-        if let Some(pa) = &self.aumid
-            && pa.eq_ignore_ascii_case("Microsoft.Windows.Explorer")
-            && let Some(we) = &win.exe
-            && exe_stem(we) == "explorer"
-        {
-            return true;
-        }
-        if let (Some(pe), Some(we)) = (&self.exe, &win.exe) {
-            if norm_exe(pe) == norm_exe(we) {
-                return true;
-            }
-            let ps = exe_stem(pe);
-            let ws = exe_stem(we);
-            if !ps.is_empty() && ps == ws && !matches!(ps.as_str(), "applicationframehost" | "explorer" | "javaw" | "python" | "pythonw") {
-                return true;
-            }
-        }
-        false
+        let path = match &self.kind {
+            PinnedKind::Exe { path, .. } => Some(path),
+            _ => self.exe.as_ref(),
+        };
+        matches!((path, &win.exe), (Some(pe), Some(we))
+            if !pe.is_empty() && pe.eq_ignore_ascii_case(we))
     }
 }
 
@@ -286,8 +267,9 @@ pub fn merge_items(
         }
     }
 
-    let mut out: Vec<DockItem> = apps.into_iter().map(DockItem::App).collect();
-    out.extend(unpinned.into_iter().map(DockItem::App));
+    let mut out: Vec<DockItem> = apps.into_iter().chain(unpinned)
+        .map(|app| DockItem::App(Box::new(app)))
+        .collect();
 
     if show_places {
         if !out.is_empty() {
@@ -388,6 +370,35 @@ mod tests {
             icon_path: None,
             icon_index: 0,
         }
+    }
+
+    #[test]
+    fn matches_by_application_id_or_exact_path_only() {
+        let mut entry = pin("Editor", r"C:\Stable\Editor.exe");
+        let mut window = RunningWindow {
+            hwnd: 1,
+            title: "Editor".into(),
+            exe: Some(r"C:\Beta\Editor.exe".into()),
+            aumid: None,
+            minimized: false,
+        };
+        assert!(!entry.matches_window(&window));
+        window.exe = entry.exe.clone();
+        assert!(entry.matches_window(&window));
+        entry.aumid = Some("Editor.Stable".into());
+        window.aumid = Some("Editor.Beta".into());
+        assert!(!entry.matches_window(&window));
+
+        let explorer = "Microsoft.Windows.Explorer".to_string();
+        entry.kind = PinnedKind::Packaged { aumid: explorer.clone() };
+        entry.aumid = None;
+        entry.exe = None;
+        window.exe = Some(r"C:\Other\explorer.exe".into());
+        window.aumid = None;
+        assert!(!entry.matches_window(&window));
+        window.exe = Some(r"C:\Windows\explorer.exe".into());
+        window.aumid = Some(explorer);
+        assert!(entry.matches_window(&window));
     }
 
     #[test]

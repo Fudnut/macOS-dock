@@ -6,8 +6,7 @@ use std::path::{Path, PathBuf};
 use dock_core::config::{PinnedEntry, PinnedKind};
 use windows::Win32::Foundation::PROPERTYKEY;
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx, IPersistFile,
-    STGM_READ,
+    CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile, STGM_READ,
 };
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_BINARY, REG_VALUE_TYPE, RRF_RT_REG_BINARY, RegGetValueW,
@@ -20,7 +19,7 @@ use crate::{from_wide_slice, to_wide};
 
 // PKEY_AppUserModel_ID = {9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}, 5
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
-    fmtid: GUID::from_u128(0x9f4c_2855_9f79_4b39_a8d0_e1d42de1d5f3),
+    fmtid: GUID::from_u128(0x9f4c_2855_9f79_4b39_a8d0_e1d4_2de1_d5f3),
     pid: 5,
 };
 
@@ -198,7 +197,6 @@ fn expand_env_vars(s: &str) -> String {
 fn resolve_lnk(lnk_path: &Path) -> LinkInfo {
     let mut info = LinkInfo::default();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(link): Result<IShellLinkW, _> = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
         else {
             return info;
@@ -359,8 +357,7 @@ pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
 
     // Fallback default pins if the taskbar had none (e.g., fresh Windows account).
     if out.is_empty() {
-        let explorer = PathBuf::from(r"C:\Windows\explorer.exe");
-        if explorer.exists() {
+        if let Some(explorer) = crate::explorer_path().filter(|p| p.is_file()) {
             out.push(PinnedEntry {
                 id: "default:explorer".into(),
                 name: "File Explorer".into(),
@@ -374,8 +371,7 @@ pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
                 icon_index: 0,
             });
         }
-        let notepad = PathBuf::from(r"C:\Windows\System32\notepad.exe");
-        if notepad.exists() {
+        if let Some(notepad) = crate::system_file("notepad.exe").filter(|p| p.is_file()) {
             out.push(PinnedEntry {
                 id: "default:notepad".into(),
                 name: "Notepad".into(),

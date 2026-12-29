@@ -3,8 +3,7 @@
 //! Creates a hidden window of class `Shell_TrayWnd` positioned ahead of Explorer's own
 //! `Shell_TrayWnd`, broadcasts `TaskbarCreated` once so running background apps (Discord, Steam,
 //! OneDrive, VPNs, NVIDIA, etc.) re-register their notification icons, captures each icon's
-//! `HICON` bitmap, tooltip, and callback info, and forwards EVERY `WM_COPYDATA` untouched to
-//! Explorer's real `Shell_TrayWnd` so Explorer's tray remains 100% intact.
+//! bitmap, tooltip, and callback. Only validated shell requests reach Explorer's current tray.
 
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -13,16 +12,17 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use dock_core::tray_wire::{
-    DW_NOTIFY_ICON, Nim, TrayClick, TrayKey, build_click_callbacks, parse_notify_icon,
+    DW_APPBAR, DW_ICON_RECT, DW_NOTIFY_ICON, Nim, NotifyIconPacket, TrayClick, TrayKey,
+    build_click_callbacks, parse_notify_icon,
 };
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetMessageW, GetPropW, GetWindowThreadProcessId, HICON,
-    HWND_BROADCAST, HWND_TOPMOST, IsWindow, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW,
+    HWND_BROADCAST, HWND_TOPMOST, IsWindow, KillTimer, MSG, PostMessageW, RemovePropW,
     PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetTimer,
     SetWindowPos, TranslateMessage, WM_COPYDATA, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
@@ -48,11 +48,11 @@ pub struct TrayIconEntry {
     pub icon: Option<IconBitmap>,
 }
 
+#[derive(Default)]
 struct TrayShared {
     icons: Mutex<Vec<TrayIconEntry>>,
     index: Mutex<HashMap<TrayKey, usize>>,
     generation: AtomicU64,
-    explorer_tray: Mutex<Option<isize>>,
     notify_hwnd: Mutex<Option<isize>>,
     notify_msg: u32,
 }
@@ -81,19 +81,20 @@ impl TrayShared {
         }
     }
 
-    fn apply_packet(&self, pkt: dock_core::tray_wire::NotifyIconPacket) {
+    fn apply_packet(&self, pkt: NotifyIconPacket, owner_pid: u32) -> bool {
         let key = pkt.key();
-        let mut owner_pid = 0u32;
-        if pkt.hwnd != 0 {
-            unsafe {
-                GetWindowThreadProcessId(HWND(pkt.hwnd as *mut c_void), Some(&mut owner_pid));
-            }
-        }
         // Extract icon bitmap synchronously while the sender's HICON is guaranteed alive.
         let bmp = pkt.hicon.and_then(|h| hicon_to_bgra(HICON(h as *mut c_void)));
 
         let mut list = self.icons.lock();
         let mut idx_map = self.index.lock();
+
+        if owner_pid == 0 || idx_map.get(&key).is_some_and(|&pos| {
+            let old = &list[pos];
+            old.owner_pid != owner_pid || old.hwnd != pkt.hwnd
+        }) {
+            return false;
+        }
 
         match pkt.action {
             Nim::Delete => {
@@ -112,13 +113,9 @@ impl TrayShared {
             Nim::Add | Nim::Modify | Nim::SetVersion => {
                 if let Some(&pos) = idx_map.get(&key) {
                     let entry = &mut list[pos];
-                    if pkt.hwnd != 0 {
-                        entry.hwnd = pkt.hwnd;
+                    if matches!(pkt.action, Nim::Add | Nim::Modify) {
+                        entry.uid = pkt.uid;
                     }
-                    if owner_pid != 0 {
-                        entry.owner_pid = owner_pid;
-                    }
-                    entry.uid = pkt.uid;
                     if let Some(cb) = pkt.callback_message {
                         entry.callback_message = Some(cb);
                     }
@@ -155,25 +152,13 @@ impl TrayShared {
             }
             Nim::SetFocus => {}
         }
+        true
     }
 
     fn sweep_dead(&self) {
         let mut list = self.icons.lock();
         let before = list.len();
-        list.retain(|entry| {
-            if entry.hwnd == 0 {
-                return false;
-            }
-            let hwnd = HWND(entry.hwnd as *mut c_void);
-            if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
-                return false;
-            }
-            let mut pid = 0u32;
-            unsafe {
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            }
-            entry.owner_pid == 0 || pid == entry.owner_pid
-        });
+        list.retain(|entry| window_pid(entry.hwnd) == Some(entry.owner_pid));
         if list.len() != before {
             let mut idx_map = self.index.lock();
             idx_map.clear();
@@ -203,6 +188,45 @@ thread_local! {
 const TIMER_SWEEP: usize = 1;
 const TIMER_ZORDER: usize = 2;
 const TIMER_INITIAL_BROADCAST: usize = 3;
+
+fn window_pid(hwnd: isize) -> Option<u32> {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut pid)) };
+    (pid != 0).then_some(pid)
+}
+
+// Windows 11 APPBARMSGDATAV3 and WINNOTIFYICONIDENTIFIER have fixed wire layouts.
+fn valid_shell_request(kind: usize, data: &[u8]) -> bool {
+    let field = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    match kind {
+        DW_APPBAR if data.len() == 64 && field(0) == 40 => match field(40) {
+            2 | 3 | 7 | 8 | 11 | 12 => field(12) <= 3, // edge
+            0 | 1 | 4..=6 | 9 | 10 => true,
+            _ => false,
+        },
+        DW_ICON_RECT if data.len() == 40 => {
+            field(0) != 0 && matches!(field(4), 1 | 2) && matches!(field(8), 28 | 32 | 40)
+                && (field(16) != 0 || data[24..].iter().any(|&b| b != 0))
+        }
+        _ => false,
+    }
+}
+
+fn refresh_tray_properties(proxy: HWND) {
+    let explorer = find_explorer_primary_tray();
+    for name in ["TaskbandHWND", "AllowConsentToStealFocus"] {
+        let wide = to_wide(name);
+        let key = PCWSTR(wide.as_ptr());
+        unsafe {
+            let value = explorer.map(|h| GetPropW(h, key)).unwrap_or_default();
+            if value.0.is_null() {
+                let _ = RemovePropW(proxy, key);
+            } else {
+                let _ = SetPropW(proxy, key, Some(value));
+            }
+        }
+    }
+}
 
 unsafe fn broadcast_taskbar_created(proxy_hwnd: HWND) {
     unsafe {
@@ -238,44 +262,46 @@ unsafe extern "system" fn tray_proxy_wndproc(
                 return LRESULT(0);
             };
 
-            // 1. Always forward untouched to Explorer's real Shell_TrayWnd FIRST.
-            let explorer = *shared.explorer_tray.lock();
-            let mut explorer_reply = 0usize;
-            if let Some(exp) = explorer {
-                let exp_hwnd = HWND(exp as *mut c_void);
-                if unsafe { IsWindow(Some(exp_hwnd)).as_bool() } {
-                    let _ = unsafe {
-                        SendMessageTimeoutW(
-                            exp_hwnd,
-                            WM_COPYDATA,
-                            wparam,
-                            lparam,
-                            SMTO_ABORTIFHUNG,
-                            3000,
-                            Some(&mut explorer_reply),
-                        )
-                    };
+            // Windows marshals WM_COPYDATA for the lifetime of this synchronous call.
+            let Some(cds) = (unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() }) else {
+                return LRESULT(0);
+            };
+            if cds.lpData.is_null() || !(1..=964).contains(&cds.cbData) {
+                return LRESULT(0);
+            }
+            let bytes = unsafe {
+                std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
+            };
+            let mut accepted_add = false;
+            if cds.dwData == DW_NOTIFY_ICON {
+                let Some(pkt) = parse_notify_icon(bytes) else { return LRESULT(0) };
+                let Some(owner) = window_pid(pkt.hwnd) else { return LRESULT(0) };
+                // wParam is optional and sender-supplied. It can disprove a match,
+                // but it cannot authenticate a process. Keep Windows' default UIPI filter.
+                if wparam.0 != 0 && window_pid(wparam.0 as isize) != Some(owner) {
+                    return LRESULT(0);
                 }
+                accepted_add = pkt.action == Nim::Add;
+                if !shared.apply_packet(pkt, owner) {
+                    return LRESULT(0);
+                }
+            } else if !valid_shell_request(cds.dwData, bytes) {
+                return LRESULT(0);
             }
 
-            // 2. Inspect and capture the icon/tooltip/callback into our dock's model.
-            let cds = unsafe { &*(lparam.0 as *const COPYDATASTRUCT) };
-            if cds.dwData == DW_NOTIFY_ICON && !cds.lpData.is_null() && cds.cbData > 0 {
-                let bytes = unsafe {
-                    std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
-                };
-                if let Some(pkt) = parse_notify_icon(bytes) {
-                    let is_add = pkt.action == Nim::Add;
-                    shared.apply_packet(pkt);
-                    // On first TaskbarCreated re-add, Explorer may reply 0 (already known) while
-                    // our proxy just learned it; returning 1 allows the app to send NIM_SETVERSION.
-                    if is_add && explorer_reply == 0 {
-                        return LRESULT(1);
-                    }
+            // Resolve the current class and Explorer image on every send. Never
+            // retain a recycled HWND or hold the icon locks across a synchronous call.
+            let mut reply = 0usize;
+            if let Some(explorer) = find_explorer_primary_tray() {
+                unsafe {
+                    let _ = SendMessageTimeoutW(
+                        explorer, WM_COPYDATA, wparam, lparam, SMTO_ABORTIFHUNG, 3000,
+                        Some(&mut reply),
+                    );
                 }
             }
-
-            LRESULT(explorer_reply as isize)
+            // Explorer may already know this icon after a TaskbarCreated broadcast.
+            if accepted_add && reply == 0 { LRESULT(1) } else { LRESULT(reply as isize) }
         }
         WM_TIMER => {
             if wparam.0 == TIMER_SWEEP {
@@ -285,6 +311,7 @@ unsafe extern "system" fn tray_proxy_wndproc(
                     }
                 });
             } else if wparam.0 == TIMER_ZORDER {
+                refresh_tray_properties(hwnd);
                 // Keep proxy Shell_TrayWnd at the front of the HWND Z-order so new tray icons find us first.
                 unsafe {
                     let _ = SetWindowPos(
@@ -319,14 +346,10 @@ impl TrayHost {
     /// Starts the proxy `Shell_TrayWnd` on a dedicated Win32 thread and notifies `notify_hwnd`
     /// with `notify_msg` whenever tray icons change.
     pub fn start(notify_hwnd: Option<isize>, notify_msg: u32) -> Self {
-        let explorer_hwnd = find_explorer_primary_tray().map(|h| h.0 as isize);
         let shared = Arc::new(TrayShared {
-            icons: Mutex::new(Vec::new()),
-            index: Mutex::new(HashMap::new()),
-            generation: AtomicU64::new(0),
-            explorer_tray: Mutex::new(explorer_hwnd),
             notify_hwnd: Mutex::new(notify_hwnd),
             notify_msg,
+            ..Default::default()
         });
         let proxy_hwnd = Arc::new(Mutex::new(None));
         let running = Arc::new(AtomicBool::new(true));
@@ -370,21 +393,7 @@ impl TrayHost {
                         return;
                     };
 
-                    // Allow elevated apps to deliver WM_COPYDATA to our non-elevated tray host.
-                    let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
-
-                    // Copy key Explorer properties (TaskbandHWND, etc.) so ITaskbarList3 keeps working.
-                    if let Some(exp) = *sh_bg.explorer_tray.lock() {
-                        let exp_h = HWND(exp as *mut c_void);
-                        for prop_name in ["TaskbandHWND", "AllowConsentToStealFocus"] {
-                            let w = to_wide(prop_name);
-                            let val = GetPropW(exp_h, PCWSTR(w.as_ptr()));
-                            if !val.0.is_null() {
-                                let _ = SetPropW(hwnd, PCWSTR(w.as_ptr()), Some(val));
-                            }
-                        }
-                    }
-
+                    refresh_tray_properties(hwnd);
                     let _ = SetWindowPos(
                         hwnd,
                         Some(HWND_TOPMOST),
@@ -455,19 +464,11 @@ impl TrayHost {
         };
         let hwnd = HWND(entry.hwnd as *mut c_void);
         unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() {
+            if window_pid(entry.hwnd) != Some(entry.owner_pid) {
                 self.shared.sweep_dead();
                 return;
             }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if entry.owner_pid != 0 && pid != entry.owner_pid {
-                self.shared.sweep_dead();
-                return;
-            }
-            if pid != 0 {
-                let _ = AllowSetForegroundWindow(pid);
-            }
+            let _ = AllowSetForegroundWindow(entry.owner_pid);
             let callbacks = build_click_callbacks(entry.uid, entry.version, click, cursor_x, cursor_y);
             for cb in callbacks {
                 let _ = SendNotifyMessageW(hwnd, cb_msg, WPARAM(cb.wparam), LPARAM(cb.lparam));
@@ -487,5 +488,59 @@ impl Drop for TrayHost {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shell_forwarding_checks_layout_and_operation() {
+        let mut appbar = [0u8; 64];
+        appbar[0] = 40;
+        appbar[40] = 3;
+        assert!(valid_shell_request(DW_APPBAR, &appbar));
+        assert!(!valid_shell_request(DW_APPBAR, &appbar[..63]));
+        assert!(!valid_shell_request(999, &appbar));
+        appbar[12] = 4;
+        assert!(!valid_shell_request(DW_APPBAR, &appbar));
+        appbar[40] = 13;
+        assert!(!valid_shell_request(DW_APPBAR, &appbar));
+
+        let mut rect = [0u8; 40];
+        rect[..4].copy_from_slice(&dock_core::tray_wire::NOTIFY_SIGNATURE.to_le_bytes());
+        rect[4] = 1;
+        rect[8] = 32;
+        rect[16] = 1;
+        assert!(valid_shell_request(DW_ICON_RECT, &rect));
+        assert!(!valid_shell_request(DW_ICON_RECT, &rect[..39]));
+        rect[16] = 0;
+        assert!(!valid_shell_request(DW_ICON_RECT, &rect));
+        rect[24] = 1;
+        assert!(valid_shell_request(DW_ICON_RECT, &rect));
+        rect[4] = 255;
+        assert!(!valid_shell_request(DW_ICON_RECT, &rect));
+    }
+
+    #[test]
+    fn tray_guid_cannot_switch_window_or_process() {
+        let shared = TrayShared::default();
+        let mut pkt = NotifyIconPacket {
+            action: Nim::Add, hwnd: 1, uid: 2, flags: 0, callback_message: Some(0x8001),
+            hicon: None, tip: None, hidden: None, version: None, guid: Some([3; 16]),
+        };
+        assert!(!shared.apply_packet(pkt.clone(), 0));
+        assert!(shared.apply_packet(pkt.clone(), 10));
+        pkt.action = Nim::Modify;
+        assert!(!shared.apply_packet(pkt.clone(), 11));
+        pkt.hwnd = 2;
+        assert!(!shared.apply_packet(pkt.clone(), 10));
+        pkt.action = Nim::Delete;
+        assert!(!shared.apply_packet(pkt.clone(), 11));
+        assert_eq!(shared.icons.lock().len(), 1);
+        pkt.hwnd = 1;
+        assert!(shared.apply_packet(pkt, 10));
+        assert!(shared.icons.lock().is_empty());
     }
 }

@@ -1,18 +1,18 @@
 //! Live Windows 11 system state: dark/light theme, Core Audio volume & mute, network status,
 //! local clock/date formatting, and Start-with-Windows registry entry.
 
-use chrono::Local;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE, SYSTEMTIME};
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
-use windows::Win32::System::Com::{
-    CLSCTX_ALL, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-};
+use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
+    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
     RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 use crate::to_wide;
 
@@ -68,7 +68,6 @@ pub fn is_system_light_theme() -> bool {
 
 fn default_audio_volume() -> Option<IAudioEndpointVolume> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
         let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
@@ -117,7 +116,6 @@ pub fn toggle_audio_mute() {
 /// Queries Windows Network List Manager for internet/network connectivity.
 pub fn is_network_online() -> bool {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let Ok(nlm): Result<INetworkListManager, _> =
             CoCreateInstance(&NetworkListManager, None, CLSCTX_INPROC_SERVER)
         else {
@@ -127,15 +125,37 @@ pub fn is_network_online() -> bool {
     }
 }
 
+fn clock_text(now: SYSTEMTIME, clock_24h: bool) -> (String, String) {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (hour, minute) = (now.wHour, now.wMinute);
+    let time = if clock_24h {
+        format!("{hour:02}:{minute:02}")
+    } else {
+        let period = if hour < 12 { "AM" } else { "PM" };
+        format!("{}:{minute:02} {period}", (hour + 11) % 12 + 1)
+    };
+    let day = DAYS[now.wDayOfWeek as usize];
+    let month = MONTHS[now.wMonth as usize - 1];
+    (time, format!("{day} {month} {}", now.wDay))
+}
+
+#[test]
+fn local_clock_formats_noon_and_midnight() {
+    let mut now = SYSTEMTIME { wMonth: 1, wDay: 1, wMinute: 5, ..Default::default() };
+    assert_eq!(clock_text(now, false), ("12:05 AM".into(), "Sun Jan 1".into()));
+    assert_eq!(clock_text(now, true).0, "00:05");
+    now.wHour = 12;
+    assert_eq!(clock_text(now, false).0, "12:05 PM");
+    now.wHour = 23;
+    assert_eq!(clock_text(now, true).0, "23:05");
+}
+
 /// Polls a full `SystemStatus` snapshot for the dock's status/clock area.
 pub fn read_system_status(clock_24h: bool) -> SystemStatus {
-    let now = Local::now();
-    let time_text = if clock_24h {
-        now.format("%H:%M").to_string()
-    } else {
-        now.format("%-I:%M %p").to_string()
-    };
-    let date_text = now.format("%a %b %-d").to_string();
+    let (time_text, date_text) = clock_text(unsafe { GetLocalTime() }, clock_24h);
     let (volume_percent, muted) = read_audio_status();
     SystemStatus {
         light_theme: is_system_light_theme(),
@@ -150,38 +170,64 @@ pub fn read_system_status(clock_24h: bool) -> SystemStatus {
 const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const RUN_VALUE_NAME: &str = "macOS-dock";
 
+fn startup_matches(value: &str, path: &str) -> bool {
+    value.eq_ignore_ascii_case(path) || value.eq_ignore_ascii_case(&format!("\"{path}\""))
+}
+
+#[test]
+fn startup_cleanup_only_matches_our_executable() {
+    let path = r"C:\Apps\macos-dock.exe";
+    assert!(startup_matches(r#""C:\Apps\MACOS-DOCK.exe""#, path));
+    assert!(startup_matches(path, path));
+    assert!(!startup_matches(r#""C:\Other\macos-dock.exe""#, path));
+    assert!(!startup_matches(r#""C:\Apps\macos-dock.exe" --custom"#, path));
+    assert!(!startup_matches("", path));
+}
+
 /// Enables or disables automatic startup at Windows sign-in (`HKCU\...\Run`).
 pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let path = exe.to_str().ok_or("Invalid startup executable path")?;
+    let wide = to_wide(&format!("\"{path}\""));
     let subkey = to_wide(RUN_SUBKEY);
     let val_name = to_wide(RUN_VALUE_NAME);
     unsafe {
         let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            KEY_SET_VALUE,
-            &mut hkey,
-        )
-        .ok()
-        .map_err(|e| format!("open Run key: {e}"))?;
+        let access = if enable { KEY_SET_VALUE } else { KEY_QUERY_VALUE | KEY_SET_VALUE };
+        let opened = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), access, &mut hkey);
+        if !enable && opened == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        opened.ok().map_err(|e| format!("open Run key: {e}"))?;
 
         let result = if enable {
-            let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
-            let quoted = format!("\"{}\"", exe.display());
-            let wide = to_wide(&quoted);
             let bytes =
                 std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * size_of::<u16>());
             RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
                 .ok()
                 .map_err(|e| format!("set Run value: {e}"))
         } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
-            Ok(())
+            // A different installation may now own the shared Run value.
+            let mut buf = vec![0u16; wide.len()];
+            let mut size = (buf.len() * size_of::<u16>()) as u32;
+            let read = RegGetValueW(
+                hkey, None, PCWSTR(val_name.as_ptr()), RRF_RT_REG_SZ, None,
+                Some(buf.as_mut_ptr().cast()), Some(&mut size),
+            );
+            if matches!(read, ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE) {
+                Ok(())
+            } else if read.is_err() {
+                Err(format!("read Run value: {read:?}"))
+            } else if startup_matches(&crate::from_wide_slice(&buf), path) {
+                RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()))
+                    .ok()
+                    .map_err(|e| format!("delete Run value: {e}"))
+            } else {
+                Ok(())
+            }
         };
 
         let _ = RegCloseKey(hkey);
-        let _ = w!("unused");
         result
     }
 }

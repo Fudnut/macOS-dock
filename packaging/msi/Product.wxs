@@ -36,8 +36,8 @@
                   Return="asyncNoWait" />
 
     <CustomAction Id="RestoreTaskbarOnUninstall"
-                  FileRef="MacosDockGuardExe"
-                  ExeCommand="--restore"
+                  FileRef="MacosDockExe"
+                  ExeCommand="--uninstall"
                   Execute="immediate"
                   Return="ignore" />
 

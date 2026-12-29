@@ -107,20 +107,44 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
     if read_u32(data, 0)? != NOTIFY_SIGNATURE {
         return None;
     }
+    // The Windows 11 wire structure always uses 32-bit handles. Older callers
+    // can specify their original 32/64-bit NOTIFYICONDATAW version in cbSize.
+    let size = match read_u32(data, 8)? {
+        152 | 168 => 152,
+        936 => 936,
+        952 => 952,
+        956 | 968 | 976 => 956,
+        _ => return None,
+    };
+    if data.len() != 8 + 956 && data.len() != 8 + size {
+        return None;
+    }
     let action = Nim::from_u32(read_u32(data, 4)?)?;
     // Payload starts at offset 8 with `NOTIFYICONDATAW` (32-bit handle fields, sign-extended).
     const BASE: usize = 8;
     let hwnd = read_u32(data, BASE + 0x004)? as i32 as isize;
     let uid = read_u32(data, BASE + 0x008)?;
     let flags = read_u32(data, BASE + 0x00C)?;
+    if hwnd == 0 || flags & !0xff != 0 {
+        return None;
+    }
+    let update = matches!(action, Nim::Add | Nim::Modify);
+    if size == 152 && (flags & (nif::STATE | nif::INFO) != 0 || action == Nim::SetVersion) {
+        return None;
+    }
 
-    let callback_message = if flags & nif::MESSAGE != 0 {
-        read_u32(data, BASE + 0x010).filter(|&m| m != 0)
+    let callback_message = if update && flags & nif::MESSAGE != 0 {
+        let message = read_u32(data, BASE + 0x010)?;
+        // Only app-defined and registered messages may be dispatched on clicks.
+        if !(0x0400..=0xffff).contains(&message) {
+            return None;
+        }
+        Some(message)
     } else {
         None
     };
 
-    let hicon = if flags & nif::ICON != 0 {
+    let hicon = if update && flags & nif::ICON != 0 {
         read_u32(data, BASE + 0x014)
             .map(|h| h as i32 as isize)
             .filter(|&h| h != 0)
@@ -128,13 +152,13 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
         None
     };
 
-    let tip = if flags & nif::TIP != 0 {
-        read_utf16_z(data, BASE + 0x018, 128)
+    let tip = if update && flags & nif::TIP != 0 {
+        Some(read_utf16_z(data, BASE + 0x018, if size == 152 { 64 } else { 128 })?)
     } else {
         None
     };
 
-    let hidden = if flags & nif::STATE != 0 {
+    let hidden = if update && flags & nif::STATE != 0 {
         let state = read_u32(data, BASE + 0x118);
         let mask = read_u32(data, BASE + 0x11C);
         match (state, mask) {
@@ -146,13 +170,17 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
     };
 
     let version = if action == Nim::SetVersion {
-        read_u32(data, BASE + 0x320)
+        Some(read_u32(data, BASE + 0x320).filter(|v| matches!(v, 0 | 3 | 4))?)
     } else {
         None
     };
 
     let guid = if flags & nif::GUID != 0 {
-        data.get(BASE + 0x3A8..BASE + 0x3B8).and_then(|s| s.try_into().ok())
+        let guid: [u8; 16] = data.get(BASE + 0x3A8..BASE + 0x3B8)?.try_into().ok()?;
+        if size < 952 || guid == [0; 16] {
+            return None;
+        }
+        Some(guid)
     } else {
         None
     };
@@ -263,6 +291,7 @@ mod tests {
         let mut buf = vec![0u8; 8 + 0x3BC];
         buf[0..4].copy_from_slice(&NOTIFY_SIGNATURE.to_le_bytes());
         buf[4..8].copy_from_slice(&0u32.to_le_bytes()); // NIM_ADD
+        buf[8..12].copy_from_slice(&956u32.to_le_bytes());
         buf[8 + 0x004..8 + 0x008].copy_from_slice(&0x0001_0203u32.to_le_bytes()); // hwnd
         buf[8 + 0x008..8 + 0x00C].copy_from_slice(&7u32.to_le_bytes()); // uid
         let flags = nif::MESSAGE | nif::ICON | nif::TIP;
@@ -281,6 +310,34 @@ mod tests {
         assert_eq!(pkt.hicon, Some(0xBEEF));
         assert_eq!(pkt.tip.as_deref(), Some("Discord"));
         assert_eq!(pkt.key(), TrayKey::HwndUid(0x0001_0203, 7));
+    }
+
+    #[test]
+    fn rejects_invalid_lengths_owners_flags_callbacks_and_versions() {
+        let mut data = [0u8; 964];
+        data[..4].copy_from_slice(&NOTIFY_SIGNATURE.to_le_bytes());
+        data[8..12].copy_from_slice(&956u32.to_le_bytes());
+        data[12] = 7;
+        assert!(parse_notify_icon(&data).is_some());
+        assert!(parse_notify_icon(&data[..963]).is_none());
+        assert!(parse_notify_icon(&[0; 964]).is_none());
+        for (offset, val) in [(0, 0u32), (4, 5), (8, 1), (12, 0), (20, 256), (20, nif::GUID)] {
+            let mut bad = data;
+            bad[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
+            assert!(parse_notify_icon(&bad).is_none());
+        }
+        data[20] = nif::MESSAGE as u8;
+        for message in [0u32, 0x10, 0x3ff, 0x10000] {
+            data[24..28].copy_from_slice(&message.to_le_bytes());
+            assert!(parse_notify_icon(&data).is_none());
+        }
+        data[4] = 4;
+        data[8 + 0x320] = 5;
+        assert!(parse_notify_icon(&data).is_none());
+        data[8 + 0x320] = 4;
+        let version = parse_notify_icon(&data).unwrap();
+        assert_eq!(version.version, Some(4));
+        assert_eq!(version.callback_message, None);
     }
 
     #[test]

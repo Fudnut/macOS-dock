@@ -742,13 +742,12 @@ impl TrayOverflowPopup {
         POPUP_STATE.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut()
                 && let Some(st) = guard.as_mut()
+                && st.visible
             {
-                if st.visible {
-                    st.visible = false;
-                    st.hovered = None;
-                    st.tracking_mouse = false;
-                    st.last_hidden_at = Some(Instant::now());
-                }
+                st.visible = false;
+                st.hovered = None;
+                st.tracking_mouse = false;
+                st.last_hidden_at = Some(Instant::now());
             }
         });
         unsafe {

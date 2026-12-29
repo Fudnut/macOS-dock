@@ -15,11 +15,13 @@ use std::time::Duration;
 use dock_core::config::DockConfig;
 use dock_core::guard_state::{ShellStateFile, is_taskbar_class};
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
+use windows::Win32::System::JobObjects::IsProcessInJob;
+use windows::Win32::System::SystemInformation::GetWindowsDirectoryW;
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
-    EVENT_MODIFY_STATE, GetProcessTimes, INFINITE, OpenEventW, OpenProcess, PROCESS_NAME_FORMAT,
+    EVENT_MODIFY_STATE, GetCurrentProcess, GetProcessTimes, INFINITE, OpenEventW, OpenProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent,
     SYNCHRONIZATION_ACCESS_RIGHTS, WaitForMultipleObjects,
 };
@@ -35,14 +37,6 @@ use windows::core::{BOOL, PCWSTR, PWSTR};
 
 fn to_wide(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
-
-fn explorer_exe_path() -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("explorer.exe")
 }
 
 fn runs_windows_explorer(pid: u32) -> bool {
@@ -67,8 +61,12 @@ fn runs_windows_explorer(pid: u32) -> bool {
         }
         PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
     };
-    path.as_os_str()
-        .eq_ignore_ascii_case(explorer_exe_path().as_os_str())
+    let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
+    if n == 0 || n >= buf.len() {
+        return false;
+    }
+    let explorer = PathBuf::from(String::from_utf16_lossy(&buf[..n])).join("explorer.exe");
+    path.as_os_str().eq_ignore_ascii_case(explorer.as_os_str())
 }
 
 fn process_start_time(pid: u32) -> Option<u64> {
@@ -272,6 +270,34 @@ fn restore_all(state_dir: &Path) {
     ShellStateFile::clear_in(state_dir);
 }
 
+fn can_watch_independently() -> bool {
+    let mut in_job = BOOL::default();
+    unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut in_job).is_ok() && !in_job.as_bool() }
+}
+
+#[test]
+fn guard_refuses_to_arm_inside_a_job() {
+    use windows::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
+
+    // Only put a disposable test process in the job, never the test runner.
+    const CHILD: &str = "MACOS_DOCK_TEST_JOB_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", "guard_refuses_to_arm_inside_a_job"])
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    unsafe {
+        let job = CreateJobObjectW(None, None).unwrap();
+        AssignProcessToJobObject(job, GetCurrentProcess()).unwrap();
+        assert!(!can_watch_independently());
+        CloseHandle(job).unwrap();
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
 
@@ -316,6 +342,11 @@ fn main() {
     };
 
     unsafe {
+        // A fallback spawn can inherit the host's job. Never signal readiness if
+        // job termination could also take the watchdog down, or the check failed.
+        if !can_watch_independently() {
+            return;
+        }
         let Ok(host_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
             // Host already exited before we could attach — ensure taskbar is restored.
             restore_all(&state_dir);

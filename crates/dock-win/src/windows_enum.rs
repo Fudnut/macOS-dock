@@ -20,6 +20,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PWSTR};
 
+const EXPLORER_ID: &str = "Microsoft.Windows.Explorer";
+
+fn verified_app_id(exe: Option<&str>, reported: Option<String>) -> Option<String> {
+    // Explorer pins can have only an app ID. Reserve it for the system binary.
+    if let Some(path) = exe
+        && let Some(expected) = crate::explorer_path()
+        && path.eq_ignore_ascii_case(&expected.to_string_lossy())
+    {
+        return Some(EXPLORER_ID.into());
+    }
+    reported.filter(|id| !id.eq_ignore_ascii_case(EXPLORER_ID))
+}
+
+#[test]
+fn explorer_id_requires_the_windows_binary() {
+    let explorer = crate::explorer_path().unwrap();
+    assert_eq!(verified_app_id(explorer.to_str(), None).as_deref(), Some(EXPLORER_ID));
+    let other = Some(r"C:\Other\explorer.exe");
+    assert_eq!(verified_app_id(other, Some(EXPLORER_ID.into())), None);
+    assert_eq!(verified_app_id(None, Some(EXPLORER_ID.into())), None);
+    assert_eq!(verified_app_id(other, Some("Other".into())).as_deref(), Some("Other"));
+}
+
 fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
     if pid == 0 {
         return (None, None);
@@ -51,6 +74,7 @@ fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
             }
         }
         let _ = CloseHandle(h);
+        let aumid = verified_app_id(exe.as_deref(), aumid);
         (exe, aumid)
     }
 }
@@ -154,8 +178,7 @@ unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
 
         let (exe, aumid) = process_exe_and_aumid(pid);
         // Skip explorer desktop shell host windows that aren't File Explorer folders.
-        if let Some(ref e) = exe
-            && e.to_ascii_lowercase().ends_with(r"\explorer.exe")
+        if aumid.as_deref() == Some(EXPLORER_ID)
             && class != "CabinetWClass"
             && class != "ExploreWClass"
         {

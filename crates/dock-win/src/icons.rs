@@ -11,7 +11,6 @@ use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
     DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
 };
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHQUERYRBINFO, SHQueryRecycleBinW,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
@@ -165,7 +164,6 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmap> {
 
 fn extract_via_shell_item(parsing_name: &str, size_px: i32) -> Option<IconBitmap> {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let wide = to_wide(parsing_name);
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
@@ -284,12 +282,7 @@ pub fn place_icon_source_with_bin(place: Place, recycle_bin_full: bool) -> IconS
         }
         Place::RecycleBin => {
             // Shell imageres.dll icons: -55 = empty bin, -54 = full bin on Windows 11.
-            let sys = std::env::var_os("SystemRoot")
-                .map(std::path::PathBuf::from)
-                .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
-                .join("System32")
-                .join("imageres.dll");
-            if sys.exists() {
+            if let Some(sys) = crate::system_file("imageres.dll").filter(|p| p.is_file()) {
                 IconSource::Resource {
                     file: sys,
                     index: if recycle_bin_full { -54 } else { -55 },

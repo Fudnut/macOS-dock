@@ -13,7 +13,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow,
+    AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow,
     GetLastActivePopup, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
     IsIconic, IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
     SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
@@ -70,7 +70,8 @@ pub fn launch(target: &LaunchTarget) {
         }
         LaunchTarget::Packaged(aumid) => {
             let arg = format!("shell:AppsFolder\\{aumid}");
-            let file = to_wide("explorer.exe");
+            let Some(path) = crate::explorer_path() else { return };
+            let file = to_wide(&path.to_string_lossy());
             let params = to_wide(&arg);
             unsafe {
                 ShellExecuteW(
@@ -124,7 +125,6 @@ pub fn focus_window(hwnd_val: isize) {
             && target_tid != fg_tid
             && AttachThreadInput(cur_tid, target_tid, true).as_bool();
 
-        let _ = AllowSetForegroundWindow(ASFW_ANY);
         if target_pid != 0 {
             let _ = AllowSetForegroundWindow(target_pid);
         }
@@ -206,7 +206,8 @@ pub fn open_place(place: Place) {
             .unwrap_or_else(|| "shell:Downloads".into()),
         Place::RecycleBin => "shell:RecycleBinFolder".into(),
     };
-    let exe = to_wide("explorer.exe");
+    let Some(path) = crate::explorer_path() else { return };
+    let exe = to_wide(&path.to_string_lossy());
     let arg = to_wide(&target);
     unsafe {
         ShellExecuteW(
@@ -222,14 +223,16 @@ pub fn open_place(place: Place) {
 
 /// Opens File Explorer highlighting the executable/shortcut path on disk.
 pub fn open_file_location(path: &Path) {
-    let _ = Command::new("explorer.exe")
+    let Some(explorer) = crate::explorer_path() else { return };
+    let _ = Command::new(explorer)
         .arg(format!("/select,{}", path.display()))
         .spawn();
 }
 
 /// Opens Task Manager.
 pub fn open_task_manager() {
-    let exe = to_wide("taskmgr.exe");
+    let Some(path) = crate::system_file("taskmgr.exe") else { return };
+    let exe = to_wide(&path.to_string_lossy());
     unsafe {
         ShellExecuteW(
             None,

@@ -19,7 +19,7 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
   - **Unified Single Pill (macOS style)** — one continuous frosted glass pill containing Start/Search, Apps & Places, and System Tray/Clock.
   - **3 Floating Islands** — Left (Start + Search), Middle (Apps + Downloads + Recycle Bin), Right (System Tray + Volume/Network + Clock/Date + Settings).
 - **Full System Tray, Clickable Icon-Grid Overflow & Controls**
-  - Real `Shell_TrayWnd` proxy tray host capturing live background tray apps (OneDrive, Discord, Steam, VPNs, RoboForm, etc.) while forwarding every message untouched to Explorer.
+  - The `Shell_TrayWnd` proxy displays background tray apps and forwards supported, validated messages to the Windows copy of Explorer.
   - Clicking the tray overflow chevron (`∨`) opens a rounded Direct2D **icon grid popup** with live app tooltips: **left-click** to open, **double-click** for default action, **right-click** for the app's native context menu.
   - Live Core Audio Volume/Mute indicator (**scroll wheel** adjusts volume, middle-click mutes, left-click opens Quick Settings `Win+A`), Network status, live Clock & Date (`Win+N`), Start (`Win`), Search (`Win+S`), Downloads, and live empty/full Recycle Bin.
 - **Live DWM Window Hover Previews & DPI-Aware Settings**
@@ -31,12 +31,14 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
 
 ## Download & Install (Windows 11 x64)
 
-Download the latest release from [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) (or build installers locally with `.\packaging\build-release.ps1`):
+Download the latest release from [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) or [build it locally](#building-from-source).
 
 - **Windows Installer (`macOS-dock-0.1.5-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
 - **Portable ZIP (`macOS-dock-0.1.5-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
 
-> **SmartScreen note:** Because release binaries are not yet Authenticode code-signed, Windows SmartScreen may show *"Windows protected your PC"* on first run — click **More info → Run anyway** (or verify against `SHA256SUMS.txt`).
+> **Verify your download.** Compare the MSI or ZIP's SHA-256 hash with the release's `SHA256SUMS.txt`. Check the MSI or the extracted executables and `PortableSetup.ps1` with `Get-AuthenticodeSignature`. Confirm the expected publisher and a valid signature. Older releases may be unsigned. If you cannot verify the download, leave Windows protection enabled and build from reviewed source.
+
+If the dock cannot read or validate an existing `config.toml`, it leaves the file unchanged and exits with a warning. Correct the file or move it aside to start with defaults.
 
 ## Recent Changes
 
@@ -60,9 +62,14 @@ cargo build --release --workspace
 # Run the dock
 .\target\release\macos-dock.exe
 
-# Optional: build MSI installer & portable ZIP into dist\ (requires WiX Toolset v5 + WixToolset.UI.wixext)
-.\packaging\build-release.ps1 -Version 0.1.5
+# Build signed release packages in dist\
+.\packaging\build-release.ps1 -Version 0.1.5 -CertificateThumbprint $env:DOCK_SIGNING_THUMBPRINT
+
+# For local testing only, build unsigned packages in dist\unsigned\
+.\packaging\build-release.ps1 -Version 0.1.5 -AllowUnsigned
 ```
+
+Packaging requires WiX v5 and `WixToolset.UI.wixext`. For releases, set `DOCK_SIGNING_THUMBPRINT` to the thumbprint of a code-signing certificate with a private key in `Cert:\CurrentUser\My`. The script uses Windows SDK SignTool to sign, timestamp and verify both executables, the portable setup script and the MSI before publishing them to the output folder.
 
 ### Useful Command-Line Flags
 

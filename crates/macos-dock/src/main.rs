@@ -40,6 +40,14 @@ fn main() {
     let mut i = 1;
     while i < args.len() {
         match args[i].as_str() {
+            "--uninstall" => {
+                emergency_restore_all(&DockConfig::config_dir());
+                if let Err(e) = dock_win::sysinfo::set_start_with_windows(false) {
+                    log::error!("Failed to clear startup entry: {e}");
+                    std::process::exit(1);
+                }
+                return;
+            }
             "--restore-taskbar" => {
                 emergency_restore_all(&DockConfig::config_dir());
                 return;
