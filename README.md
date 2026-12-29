@@ -30,8 +30,8 @@ A lightweight, native Rust macOS-style Liquid Glass dock and taskbar replacement
 
 Download the latest ready-to-install release from the [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) page:
 
-- **Windows Installer (`macOS-dock-0.1.1-x64.msi`)** — Double-click to install per-user (no admin prompt needed), adds Start Menu & Desktop shortcuts, registers in **Settings → Apps**, and launches automatically.
-- **Portable ZIP (`macOS-dock-0.1.1-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd`.
+- **Windows Installer (`macOS-dock-0.1.2-x64.msi`)** — Double-click to install per-user (no admin prompt needed), adds Start Menu & Desktop shortcuts, registers in **Settings → Apps**, and launches automatically.
+- **Portable ZIP (`macOS-dock-0.1.2-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd`.
 
 > **SmartScreen note:** Because these binaries are not yet Authenticode code-signed, Windows SmartScreen may show "Windows protected your PC" on first run — click **More info → Run anyway** (or verify against `SHA256SUMS.txt`).
 

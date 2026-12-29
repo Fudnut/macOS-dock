@@ -15,6 +15,7 @@ mod app;
 mod gfx;
 mod menu;
 mod settings_ui;
+mod tray_popup;
 
 use dock_core::config::{DockConfig, DockStyle};
 use dock_core::geometry::DockEdge;

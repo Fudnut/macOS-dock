@@ -39,7 +39,9 @@ use dock_win::windows_enum::{
     foreground_app_hwnd, is_fullscreen_on_monitor, list_running_windows,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, RGN_OR, ScreenToClient, SetWindowRgn,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -60,13 +62,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::gfx::{DockRenderer, FrameDraw};
-use crate::menu::{
-    AppMenuAction, DockMenuAction, show_app_menu, show_dock_menu, show_tray_overflow_menu,
-};
+use crate::menu::{AppMenuAction, DockMenuAction, show_app_menu, show_dock_menu};
 use crate::settings_ui::{
     WM_SETTINGS_CHANGED, WM_SETTINGS_QUIT, WM_SETTINGS_REIMPORT_PINS, open_settings_window,
     take_updated_config,
 };
+use crate::tray_popup::{TrayOverflowPopup, WM_TRAY_POPUP_ACTION, take_pending_tray_action};
 
 const WM_TRAY_UPDATED: u32 = WM_USER + 0x77;
 const WM_BIN_UPDATED: u32 = WM_USER + 0x78;
@@ -126,6 +127,7 @@ pub struct DockApp {
     taskbar: TaskbarController,
     tray_host: TrayHost,
     preview: Option<HoverPreview>,
+    tray_popup: Option<TrayOverflowPopup>,
     icons: IconCache,
     status: SystemStatus,
 
@@ -163,6 +165,8 @@ pub struct DockApp {
     recycle_bin_full: bool,
     bin_poller_full: Arc<AtomicBool>,
     bin_poller_stop: Arc<(Mutex<bool>, Condvar)>,
+    window_shown: bool,
+    applied_region_rects: Vec<Rect>,
 }
 
 fn spawn_recycle_bin_poller(
@@ -255,6 +259,7 @@ impl DockApp {
 
         let tray_host = TrayHost::start(Some(hwnd.0 as isize), WM_TRAY_UPDATED);
         let preview = HoverPreview::new().ok();
+        let tray_popup = TrayOverflowPopup::new(hwnd).ok();
 
         let initial_hide = if config.auto_hide { 1.0 } else { 0.0 };
         let dummy_surface = DockSurfaceLayout {
@@ -276,6 +281,7 @@ impl DockApp {
             taskbar,
             tray_host,
             preview,
+            tray_popup,
             icons: IconCache::default(),
             status,
             items: Vec::new(),
@@ -308,6 +314,8 @@ impl DockApp {
             recycle_bin_full: false,
             bin_poller_full: Arc::new(AtomicBool::new(false)),
             bin_poller_stop: Arc::new((Mutex::new(false), Condvar::new())),
+            window_shown: false,
+            applied_region_rects: Vec::new(),
         };
 
         spawn_recycle_bin_poller(
@@ -322,7 +330,6 @@ impl DockApp {
         app.relayout_and_render(true);
 
         unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
             let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 250, None);
             let _ = SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
@@ -373,6 +380,9 @@ impl DockApp {
         }
         if let Some(ref mut p) = self.preview {
             p.hide();
+        }
+        if let Some(ref mut tp) = self.tray_popup {
+            tp.hide();
         }
         self.appbar.remove();
         self.taskbar.restore();
@@ -449,23 +459,14 @@ impl DockApp {
                 if let Some(ref mut p) = self.preview {
                     p.hide();
                 }
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                if let Some(ref mut tp) = self.tray_popup {
+                    tp.hide();
                 }
-            } else {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                    let _ = SetWindowPos(
-                        self.hwnd,
-                        Some(HWND_TOPMOST),
-                        0,
-                        0,
-                        0,
-                        0,
-                        SWP_NOACTIVATE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-                            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
-                    );
+                if self.window_shown {
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    }
+                    self.window_shown = false;
                 }
             }
         }
@@ -507,8 +508,117 @@ impl DockApp {
         (left_len, middle_len_logical, right_len)
     }
 
+    /// Applies a tight kernel-level Win32 `SetWindowRgn` covering ONLY the visible glass pill(s),
+    /// any currently magnified/protruding icons, and the hover caption. Everything outside this
+    /// region passes mouse hover, browser tab close (`×`), and window controls (`— ☐ ×`) straight
+    /// through to underlying processes with zero occlusion.
+    fn update_window_region(&mut self) {
+        let win_w = self.surface.window_rect.width().max(1);
+        let win_h = self.surface.window_rect.height().max(1);
+        let pad = 3;
+
+        let mut rects: Vec<Rect> = Vec::with_capacity(6);
+        let mut push_rect = |r: RectF, extra: i32| {
+            let l = (r.x.floor() as i32 - extra).clamp(0, win_w);
+            let t = (r.y.floor() as i32 - extra).clamp(0, win_h);
+            let rr = (r.right().ceil() as i32 + extra).clamp(0, win_w);
+            let b = (r.bottom().ceil() as i32 + extra).clamp(0, win_h);
+            if rr > l && b > t {
+                rects.push(Rect::new(l, t, rr, b));
+            }
+        };
+
+        if let Some(lp) = self.surface.left_pill {
+            push_rect(lp, pad);
+        }
+        push_rect(self.surface.middle_pill, pad);
+        if let Some(rp) = self.surface.right_pill {
+            push_rect(rp, pad);
+        }
+
+        // Include magnified/bouncing slots that protrude outside middle_pill.
+        if self.presence.value > 0.001 || self.bounce.is_some() {
+            let mp = self.surface.middle_pill;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut any = false;
+            for (slot, item) in self.slots.iter().zip(&self.items) {
+                if matches!(item, DockItem::Separator) {
+                    continue;
+                }
+                let r = slot.rect;
+                if r.x < mp.x || r.y < mp.y || r.right() > mp.right() || r.bottom() > mp.bottom() {
+                    min_x = min_x.min(r.x);
+                    min_y = min_y.min(r.y);
+                    max_x = max_x.max(r.right());
+                    max_y = max_y.max(r.bottom());
+                    any = true;
+                }
+            }
+            if any {
+                push_rect(
+                    RectF::new(min_x, min_y, max_x - min_x, max_y - min_y),
+                    pad + 2,
+                );
+            }
+        }
+
+        if let Some(ref d) = self.drag
+            && d.active
+            && let Some(slot) = self.slots.get(d.slot_idx)
+        {
+            push_rect(
+                RectF::new(
+                    d.cur_x - slot.rect.w * 0.5,
+                    d.cur_y - slot.rect.h * 0.5,
+                    slot.rect.w,
+                    slot.rect.h,
+                ),
+                pad + 2,
+            );
+        }
+
+        if let Some(cap) = self.renderer.caption_bounds() {
+            push_rect(cap, pad);
+        }
+
+        if rects.is_empty() || rects == self.applied_region_rects {
+            return;
+        }
+
+        unsafe {
+            let first = rects[0];
+            let combined = CreateRectRgn(first.left, first.top, first.right, first.bottom);
+            if combined.is_invalid() {
+                return;
+            }
+            for r in rects.iter().skip(1) {
+                let next = CreateRectRgn(r.left, r.top, r.right, r.bottom);
+                if !next.is_invalid() {
+                    let _ = CombineRgn(Some(combined), Some(combined), Some(next), RGN_OR);
+                    let _ = DeleteObject(HGDIOBJ(next.0));
+                }
+            }
+            // On success, Windows takes ownership of `combined` (must NOT delete it).
+            if SetWindowRgn(self.hwnd, Some(combined), false) == 0 {
+                let _ = DeleteObject(HGDIOBJ(combined.0));
+            } else {
+                self.applied_region_rects = rects;
+            }
+        }
+    }
+
     fn relayout_and_render(&mut self, force_window_move: bool) {
-        if self.fullscreen_active {
+        let should_show = !self.fullscreen_active && self.hide_spring.value < 0.99;
+        if !should_show {
+            if self.window_shown {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.window_shown = false;
+            }
             return;
         }
 
@@ -864,9 +974,10 @@ impl DockApp {
             .zip(self.tray_icons.iter())
             .collect();
 
-        // Build hover caption if pointer hovers an item, tray icon, or button (and preview isn't showing).
+        // Build hover caption if pointer hovers an item, tray icon, or button (and popups aren't showing).
         let preview_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
-        let hover_caption_owned: Option<(String, RectF)> = if self.drag.as_ref().is_some_and(|d| d.active) {
+        let tray_popup_vis = self.tray_popup.as_ref().is_some_and(|t| t.is_visible());
+        let hover_caption_owned: Option<(String, RectF)> = if self.drag.as_ref().is_some_and(|d| d.active) || tray_popup_vis {
             None
         } else {
             match self.hovered {
@@ -954,6 +1065,25 @@ impl DockApp {
 
         if let Err(e) = self.renderer.render(&frame) {
             log::error!("Render error: {e}");
+        }
+        self.update_window_region();
+
+        if !self.window_shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                        | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+                );
+            }
+            self.window_shown = true;
         }
     }
 
@@ -1168,7 +1298,8 @@ impl DockApp {
         let keep_open = self.pointer_in_dock
             || self.menu_open
             || self.drag.is_some()
-            || self.preview.as_ref().is_some_and(|p| p.contains_screen_point(cx, cy));
+            || self.preview.as_ref().is_some_and(|p| p.contains_screen_point(cx, cy))
+            || self.tray_popup.as_ref().is_some_and(|t| t.is_visible());
 
         if at_edge || keep_open {
             self.hide_spring.set_target(0.0);
@@ -1285,6 +1416,9 @@ impl DockApp {
         if let Some(ref mut p) = self.preview {
             p.hide();
         }
+        if let Some(ref mut tp) = self.tray_popup {
+            tp.hide();
+        }
         if let Some(HitTarget::Item(idx)) = self.hit_test_local(x, y)
             && let Some(DockItem::App(a)) = self.items.get(idx)
             && let Some(pin_idx) = a.pin_index
@@ -1337,19 +1471,29 @@ impl DockApp {
                 }
             }
             Some(HitTarget::TrayOverflow) => {
+                if let Some(ref mut p) = self.preview {
+                    p.hide();
+                }
                 let overflow: Vec<_> = self
                     .tray_icons
                     .iter()
                     .skip(MAX_VISIBLE_TRAY_ICONS)
                     .cloned()
                     .collect();
-                self.menu_open = true;
-                return Some(PendingMenu::TrayOverflow {
-                    hwnd: self.hwnd,
-                    overflow,
-                    screen_x,
-                    screen_y,
-                });
+                let anchor_local = self.tray_overflow_btn.unwrap_or(self.surface.middle_pill);
+                let anchor_screen = anchor_local
+                    .to_screen_rect(self.surface.window_rect.left, self.surface.window_rect.top);
+                if let Some(ref mut tp) = self.tray_popup {
+                    tp.toggle(
+                        overflow,
+                        anchor_screen,
+                        self.config.edge,
+                        self.monitor.rect,
+                        self.monitor.scale(),
+                        self.status.light_theme,
+                    );
+                }
+                self.relayout_and_render(false);
             }
             Some(HitTarget::Item(idx)) => {
                 let Some(item) = self.items.get(idx).cloned() else {
@@ -1436,6 +1580,9 @@ impl DockApp {
     fn on_right_up(&mut self, x: f32, y: f32) -> Option<PendingMenu> {
         if let Some(ref mut p) = self.preview {
             p.hide();
+        }
+        if let Some(ref mut tp) = self.tray_popup {
+            tp.hide();
         }
         let screen_x = self.surface.window_rect.left + x.round() as i32;
         let screen_y = self.surface.window_rect.top + y.round() as i32;
@@ -1659,12 +1806,6 @@ enum PendingMenu {
         screen_x: i32,
         screen_y: i32,
     },
-    TrayOverflow {
-        hwnd: HWND,
-        overflow: Vec<TrayIconEntry>,
-        screen_x: i32,
-        screen_y: i32,
-    },
     Settings {
         hwnd: HWND,
         config: DockConfig,
@@ -1707,31 +1848,6 @@ fn run_pending_menu(pending: PendingMenu) {
             if let Some(n) = next {
                 run_pending_menu(n);
             }
-        }
-        PendingMenu::TrayOverflow {
-            hwnd,
-            overflow,
-            screen_x,
-            screen_y,
-        } => {
-            let picked = show_tray_overflow_menu(hwnd, &overflow, screen_x, screen_y);
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(dock) = guard.as_mut()
-                {
-                    dock.menu_open = false;
-                    if let Some((oi, is_right)) = picked
-                        && let Some(entry) = overflow.get(oi)
-                    {
-                        let kind = if is_right {
-                            TrayClick::RightClick
-                        } else {
-                            TrayClick::LeftClick
-                        };
-                        dock.tray_host.click_icon(entry.key, kind, screen_x, screen_y);
-                    }
-                }
-            });
         }
         PendingMenu::Settings {
             hwnd,
@@ -1945,6 +2061,19 @@ unsafe extern "system" fn dock_wndproc(
                     app.relayout_and_render(false);
                 }
             });
+            LRESULT(0)
+        }
+        WM_TRAY_POPUP_ACTION => {
+            if let Some(act) = take_pending_tray_action() {
+                APP_CELL.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut()
+                        && let Some(app) = guard.as_mut()
+                    {
+                        app.tray_host
+                            .click_icon(act.key, act.click, act.screen_x, act.screen_y);
+                    }
+                });
+            }
             LRESULT(0)
         }
         WM_BIN_UPDATED => {

@@ -5,7 +5,6 @@ use dock_core::geometry::DockEdge;
 use dock_core::magnify::MagnifyStrength;
 use dock_core::model::DockApp;
 use dock_win::to_wide;
-use dock_win::tray_host::TrayIconEntry;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, DestroyMenu, HMENU, MF_CHECKED, MF_DISABLED, MF_GRAYED, MF_POPUP,
@@ -220,42 +219,4 @@ pub fn show_dock_menu(
         99 => Some(DockMenuAction::QuitAndRestore),
         _ => None,
     }
-}
-
-/// Shows the tray overflow menu listing extra background tray icons that didn't fit on the strip.
-/// Returns `(entry_index, is_right_click)` if the user selects an action.
-pub fn show_tray_overflow_menu(
-    hwnd: HWND,
-    overflow: &[TrayIconEntry],
-    screen_x: i32,
-    screen_y: i32,
-) -> Option<(usize, bool)> {
-    if overflow.is_empty() {
-        return None;
-    }
-    let menu = unsafe { CreatePopupMenu().ok()? };
-    append_str(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, "Hidden Tray Icons");
-    append_sep(menu);
-
-    for (i, icon) in overflow.iter().enumerate() {
-        let name = if icon.tip.trim().is_empty() {
-            format!("Tray App #{}", i + 1)
-        } else {
-            icon.tip.lines().next().unwrap_or("Tray App").to_string()
-        };
-        let sub = unsafe { CreatePopupMenu().ok()? };
-        append_str(sub, MF_STRING, 1000 + i * 2, "Open (Left Click)");
-        append_str(sub, MF_STRING, 1000 + i * 2 + 1, "Context Menu (Right Click)");
-        append_str(menu, MF_POPUP, sub.0 as usize, &name);
-    }
-
-    let cmd = track_menu(hwnd, menu, screen_x, screen_y) as usize;
-    if cmd >= 1000 {
-        let idx = (cmd - 1000) / 2;
-        let right = (cmd - 1000) % 2 == 1;
-        if idx < overflow.len() {
-            return Some((idx, right));
-        }
-    }
-    None
 }

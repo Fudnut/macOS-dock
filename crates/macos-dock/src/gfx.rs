@@ -468,6 +468,7 @@ pub struct DockRenderer {
     caption_surface: Option<CompositionDrawingSurface>,
     caption_key: Option<CaptionCacheKey>,
     caption_size: (f32, f32),
+    caption_rect: Option<RectF>,
 
     built_light_theme: bool,
     built_edge: DockEdge,
@@ -588,6 +589,7 @@ impl DockRenderer {
             caption_surface: None,
             caption_key: None,
             caption_size: (0.0, 0.0),
+            caption_rect: None,
             built_light_theme: light_theme,
             built_edge: edge,
             built_shimmer: shimmer,
@@ -600,6 +602,11 @@ impl DockRenderer {
         for sv in &mut self.slot_pool {
             sv.bound_key = None;
         }
+    }
+
+    /// Returns the window-local bounds of the currently visible hover caption (if any).
+    pub fn caption_bounds(&self) -> Option<RectF> {
+        self.caption_rect
     }
 
     fn rebuild_glass_if_needed(
@@ -968,6 +975,7 @@ impl DockRenderer {
     fn update_caption(&mut self, f: &FrameDraw<'_>) -> Result<()> {
         let Some((text, anchor)) = f.hover_caption.filter(|(t, _)| !t.is_empty()) else {
             self.caption_visual.SetIsVisible(false)?;
+            self.caption_rect = None;
             return Ok(());
         };
         let s = f.scale;
@@ -1082,6 +1090,7 @@ impl DockRenderer {
 
         self.caption_visual.SetOffset(v3(cx, cy, 0.0))?;
         self.caption_visual.SetIsVisible(true)?;
+        self.caption_rect = Some(RectF::new(cx, cy, cap_w, cap_h));
         Ok(())
     }
 
