@@ -12,8 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetWindowThreadProcessId, IsIconic, PostMessageW, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow, WM_CLOSE,
+    AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
+    SwitchToThisWindow, WM_CLOSE,
 };
 use windows::core::{PCWSTR, w};
 
@@ -82,7 +83,8 @@ pub fn launch(target: &LaunchTarget) {
     }
 }
 
-/// Focuses and restores a running top-level window cleanly.
+/// Focuses and restores a running top-level window cleanly, including minimized elevated
+/// windows (such as Task Manager) where `ShowWindow(SW_RESTORE)` is blocked by UIPI.
 pub fn focus_window(hwnd_val: isize) {
     if hwnd_val == 0 {
         return;
@@ -94,12 +96,20 @@ pub fn focus_window(hwnd_val: isize) {
         if pid != 0 {
             let _ = AllowSetForegroundWindow(pid);
         }
-        if IsIconic(hwnd).as_bool() {
+        let was_iconic = IsIconic(hwnd).as_bool();
+        if was_iconic {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
         }
         let _ = SetForegroundWindow(hwnd);
+
+        // Fallback for elevated/admin windows (e.g. Task Manager) or foreground-lock cases:
+        // Windows UIPI blocks `ShowWindow(SW_RESTORE)` from medium integrity, whereas
+        // `SwitchToThisWindow(hwnd, true)` restores and brings the window to the front cleanly.
+        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
+            SwitchToThisWindow(hwnd, true);
+        }
     }
 }
 

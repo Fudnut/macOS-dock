@@ -25,7 +25,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$ukey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\macOS-dock';" ^
   "New-Item -Path $ukey -Force | Out-Null;" ^
   "Set-ItemProperty $ukey DisplayName 'macOS Dock for Windows 11';" ^
-  "Set-ItemProperty $ukey DisplayVersion '0.1.3';" ^
+  "Set-ItemProperty $ukey DisplayVersion '0.1.4';" ^
   "Set-ItemProperty $ukey Publisher 'Fudnut';" ^
   "Set-ItemProperty $ukey InstallLocation $dst;" ^
   "Set-ItemProperty $ukey DisplayIcon (Join-Path $dst 'macos-dock.ico');" ^

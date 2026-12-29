@@ -2,6 +2,11 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.4] - 2026-12-30
+
+### Fixed
+- **Restoring Minimized Elevated Windows (`crates/dock-win/src/actions.rs`):** Added a `SwitchToThisWindow(hwnd, true)` fallback inside `focus_window()` when `ShowWindow(SW_RESTORE)` / `SetForegroundWindow` is blocked by Windows UIPI—fixing clicking the dock icon or hover preview card for minimized elevated apps like **Task Manager**, admin Terminal, and Registry Editor.
+
 ## [0.1.3] - 2026-12-30
 
 ### Fixed
