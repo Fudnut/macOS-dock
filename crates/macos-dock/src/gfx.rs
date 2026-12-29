@@ -975,8 +975,8 @@ unsafe fn draw_running_indicator(
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
     let dot_len = if active { 14.0 * s } else { 4.5 * s };
-    let dot_thick = 3.2 * s;
-    let margin = 4.0 * s;
+    let dot_thick = 3.0 * s;
+    let margin = 2.5 * s;
 
     let rect = match edge {
         DockEdge::Bottom => D2D_RECT_F {

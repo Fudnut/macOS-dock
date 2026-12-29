@@ -11,7 +11,7 @@ use dock_core::geometry::{
     DockEdge, DockSurfaceLayout, LayoutParams, Rect, RectF, compute_surface_layout,
 };
 use dock_core::magnify::{
-    SlotKind, Spring, launch_bounce_offset, magnified_spans, rest_spans,
+    SlotKind, Spring, launch_bounce_offset, lift_offset, magnified_spans, rest_spans,
 };
 use dock_core::model::{
     ClickDecision, DockItem, IconSource, app_to_pinned_entry, decide_left_click, merge_items,
@@ -439,8 +439,8 @@ impl DockApp {
         let vert = edge.is_vertical();
         let slot_kinds: Vec<SlotKind> = self.items.iter().map(|i| i.slot_kind()).collect();
 
-        // Compute rest strip length first so we can size the dock and convert pointer coordinates.
-        let (_, rest_mid_l) = rest_spans(&slot_kinds, self.config.icon_size);
+        // Compute rest strip geometry FIRST so `rest_strip_start` is 100% invariant while magnifying.
+        let (rest_slots_l, rest_mid_l) = rest_spans(&slot_kinds, self.config.icon_size);
         let max_mid_l = {
             let mon_span_l = if vert {
                 self.monitor.rect.height() as f32 / s
@@ -450,12 +450,61 @@ impl DockApp {
             (mon_span_l - 300.0).max(200.0)
         };
 
+        let (rest_left_l, rest_mid_clamped, rest_right_l) =
+            self.section_lengths_logical(rest_mid_l.min(max_mid_l));
+        let rest_surface = compute_surface_layout(&LayoutParams {
+            monitor: self.monitor.rect,
+            scale: s,
+            edge,
+            style: self.config.style,
+            icon_size: self.config.icon_size,
+            peak_factor: self.config.magnification.peak(),
+            edge_gap: self.config.edge_gap,
+            left_len: rest_left_l,
+            middle_len: rest_mid_clamped,
+            right_len: rest_right_l,
+            growth_pad: 44.0,
+            hide_progress: self.hide_spring.value.clamp(0.0, 1.0),
+        });
+        let sep_px = 14.0 * s;
+        let rest_mp = rest_surface.middle_pill;
+        let rest_mid_origin = match self.config.style {
+            DockStyle::Islands => if vert { rest_mp.y } else { rest_mp.x },
+            DockStyle::Unified => {
+                let left_px = rest_left_l * s;
+                if vert {
+                    rest_mp.y + if rest_left_l > 0.0 { left_px + sep_px } else { 0.0 }
+                } else {
+                    rest_mp.x + if rest_left_l > 0.0 { left_px + sep_px } else { 0.0 }
+                }
+            }
+        };
+        let rest_avail_mid = match self.config.style {
+            DockStyle::Islands => if vert { rest_mp.h } else { rest_mp.w },
+            DockStyle::Unified => {
+                let total = if vert { rest_mp.h } else { rest_mp.w };
+                let l_take = if rest_left_l > 0.0 { rest_left_l * s + sep_px } else { 0.0 };
+                let r_take = rest_right_l * s + sep_px;
+                (total - l_take - r_take).max(40.0)
+            }
+        };
+        let rest_strip_start = rest_mid_origin + ((rest_avail_mid - rest_mid_l * s) * 0.5).max(0.0);
+
+        // Update pointer_along_rest BEFORE computing magnified_spans (zero lag, zero drift!).
+        if let Some((px_x, px_y)) = self.pointer_local
+            && self.pointer_in_dock
+        {
+            let p_along = if vert { px_y } else { px_x };
+            self.pointer_along_rest = Some((p_along - rest_strip_start) / s);
+        }
+
+        let presence_val = self.presence.value.clamp(0.0, 1.0);
         let (mag_spans_l, mag_mid_l) = magnified_spans(
             &slot_kinds,
             self.config.icon_size,
             self.config.magnification,
             self.pointer_along_rest,
-            self.presence.value.clamp(0.0, 1.0),
+            presence_val,
             Some(max_mid_l),
         );
 
@@ -496,7 +545,6 @@ impl DockApp {
 
         // Lay out Left, Middle, and Right sub-controls inside the glass pill(s).
         let mp = self.surface.middle_pill;
-        let sep_px = 14.0 * s;
 
         let (left_box, mid_origin_along, right_box) = match self.config.style {
             DockStyle::Islands => {
@@ -542,7 +590,6 @@ impl DockApp {
         // --- Middle app & place icons ---
         // Center the strip inside the allocated middle span (important when Unified pill is clamped).
         let mag_mid_px = mag_mid_l * s;
-        let rest_mid_px = rest_mid_l * s;
         let avail_mid_px = match self.config.style {
             DockStyle::Islands => if vert { mp.h } else { mp.w },
             DockStyle::Unified => {
@@ -554,16 +601,7 @@ impl DockApp {
         };
         let strip_start = mid_origin_along + ((avail_mid_px - mag_mid_px) * 0.5).max(0.0);
 
-        // Remember rest strip start so pointer_along_rest stays jitter-free while expanding!
-        let rest_strip_start = mid_origin_along + ((avail_mid_px - rest_mid_px) * 0.5).max(0.0);
-        if let Some((px_x, px_y)) = self.pointer_local {
-            let p_along = if vert { px_y } else { px_x };
-            if self.pointer_in_dock {
-                self.pointer_along_rest = Some((p_along - rest_strip_start) / s);
-            }
-        }
-
-        let icon_pad_outer = 11.0 * s; // baseline offset from outer glass edge (leaves room for running dot)
+        let icon_pad_outer = 8.0 * s; // baseline offset from outer glass edge (leaves room for running dot)
         let now = Instant::now();
         let bounce_info = self.bounce.as_ref().and_then(|b| {
             let elapsed = now.duration_since(b.started).as_secs_f32();
@@ -578,32 +616,50 @@ impl DockApp {
         }
 
         self.slots.clear();
-        for (idx, (&(off_l, size_l), item)) in mag_spans_l.iter().zip(&self.items).enumerate() {
+        for (idx, ((&(off_l, size_l), &(r_off_l, r_w_l)), item)) in mag_spans_l
+            .iter()
+            .zip(&rest_slots_l)
+            .zip(&self.items)
+            .enumerate()
+        {
             let pos = strip_start + off_l * s;
             let sz = size_l * s;
             let bounce_px = match (item, bounce_info.as_ref()) {
                 (DockItem::App(a), Some((bid, boff))) if a.id == *bid => *boff,
                 _ => 0.0,
             };
+            let lift_px = if matches!(item, DockItem::Separator) {
+                0.0
+            } else if let Some(ptr) = self.pointer_along_rest {
+                let rest_center = r_off_l + r_w_l * 0.5;
+                lift_offset(
+                    ptr - rest_center,
+                    self.config.icon_size,
+                    self.config.magnification,
+                    presence_val,
+                ) * s
+            } else {
+                0.0
+            };
 
             let rect = match edge {
                 DockEdge::Bottom => {
-                    let y = mp.bottom() - icon_pad_outer - sz - bounce_px;
+                    let y = mp.bottom() - icon_pad_outer - sz - lift_px - bounce_px;
                     RectF::new(pos, y, sz, sz)
                 }
                 DockEdge::Top => {
-                    // Icons grow DOWNWARD from the top baseline!
-                    let y = mp.y + icon_pad_outer + bounce_px;
+                    // Icons swell and pop DOWNWARD out of the top glass pill!
+                    let y = mp.y + icon_pad_outer + lift_px + bounce_px;
                     RectF::new(pos, y, sz, sz)
                 }
                 DockEdge::Left => {
-                    // Icons grow RIGHTWARD from the left baseline!
-                    let x = mp.x + icon_pad_outer + bounce_px;
+                    // Icons swell and pop RIGHTWARD out of the left glass pill!
+                    let x = mp.x + icon_pad_outer + lift_px + bounce_px;
                     RectF::new(x, pos, sz, sz)
                 }
                 DockEdge::Right => {
-                    // Icons grow LEFTWARD from the right baseline!
-                    let x = mp.right() - icon_pad_outer - sz - bounce_px;
+                    // Icons swell and pop LEFTWARD out of the right glass pill!
+                    let x = mp.right() - icon_pad_outer - sz - lift_px - bounce_px;
                     RectF::new(x, pos, sz, sz)
                 }
             };
@@ -858,11 +914,109 @@ impl DockApp {
         None
     }
 
+    fn is_over_app_strip(&self, x: f32, y: f32) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let halo = if self.presence.target > 0.5 {
+            10.0 * self.monitor.scale()
+        } else {
+            0.0
+        };
+        let first = self.slots.first().expect("non-empty").hit_rect;
+        let last = self.slots.last().expect("non-empty").hit_rect;
+        let mp = self.surface.middle_pill;
+        if self.config.edge.is_vertical() {
+            let min_y = first.y - halo;
+            let max_y = last.bottom() + halo;
+            let in_along = y >= min_y && y <= max_y;
+            let in_across = match self.config.edge {
+                DockEdge::Left => x >= mp.x - halo && x <= self.slots.iter().map(|s| s.rect.right()).fold(mp.right(), f32::max) + halo,
+                DockEdge::Right => x <= mp.right() + halo && x >= self.slots.iter().map(|s| s.rect.x).fold(mp.x, f32::min) - halo,
+                _ => false,
+            };
+            in_along && in_across
+        } else {
+            let min_x = first.x - halo;
+            let max_x = last.right() + halo;
+            let in_along = x >= min_x && x <= max_x;
+            let in_across = match self.config.edge {
+                DockEdge::Top => y >= mp.y - halo && y <= self.slots.iter().map(|s| s.rect.bottom()).fold(mp.bottom(), f32::max) + halo,
+                DockEdge::Bottom => y <= mp.bottom() + halo && y >= self.slots.iter().map(|s| s.rect.y).fold(mp.y, f32::min) - halo,
+                _ => false,
+            };
+            in_along && in_across
+        }
+    }
+
+    /// Directly polls the real hardware cursor at 60 fps inside `on_anim_tick` so hover
+    /// magnification never stalls on `WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE` windows.
+    fn sync_cursor_hover(&mut self) -> bool {
+        if self.fullscreen_active || self.menu_open || self.drag.as_ref().is_some_and(|d| d.active) {
+            return false;
+        }
+        let Some((cx, cy)) = cursor_pos() else {
+            return false;
+        };
+        let wr = self.surface.window_rect;
+        let lx = (cx - wr.left) as f32;
+        let ly = (cy - wr.top) as f32;
+
+        let in_window = wr.contains(cx, cy);
+        let hit = if in_window {
+            self.hit_test_local(lx, ly)
+        } else {
+            None
+        };
+        let over_apps = in_window && self.is_over_app_strip(lx, ly);
+
+        let mut changed = false;
+        if hit.is_some() || over_apps {
+            let prev_pt = self.pointer_local;
+            let moved = prev_pt.is_none_or(|(px, py)| (px - lx).abs() > 0.4 || (py - ly).abs() > 0.4);
+            self.pointer_local = Some((lx, ly));
+            self.pointer_in_dock = true;
+            let want_presence = if over_apps { 1.0 } else { 0.0 };
+            if (self.presence.target - want_presence).abs() > 0.01 {
+                self.presence.set_target(want_presence);
+                changed = true;
+            }
+            if moved && (over_apps || self.presence.value > 0.001) {
+                changed = true;
+            }
+            if hit != self.hovered {
+                self.hovered = hit;
+                self.hover_started = hit.map(|_| Instant::now());
+                changed = true;
+                if let Some(ref mut prev) = self.preview
+                    && prev.is_visible()
+                {
+                    let stay = match hit {
+                        Some(HitTarget::Item(idx)) => matches!(self.items.get(idx), Some(DockItem::App(a)) if a.is_running()),
+                        _ => false,
+                    };
+                    if !stay {
+                        prev.hide();
+                    }
+                }
+            }
+        } else if self.pointer_in_dock || self.hovered.is_some() || self.presence.target > 0.0 {
+            self.pointer_in_dock = false;
+            self.pointer_local = None;
+            self.hovered = None;
+            self.hover_started = None;
+            self.presence.set_target(0.0);
+            changed = true;
+        }
+        changed
+    }
+
     fn on_anim_tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
 
+        let cursor_changed = self.sync_cursor_hover();
         let p_moving = self.presence.step(dt);
         let h_moving = self.hide_spring.step(dt);
         let bouncing = self.bounce.is_some();
@@ -891,7 +1045,7 @@ impl DockApp {
             }
         }
 
-        if p_moving || h_moving || bouncing {
+        if cursor_changed || p_moving || h_moving || bouncing {
             self.relayout_and_render(h_moving);
         }
     }
@@ -1004,11 +1158,10 @@ impl DockApp {
         }
 
         let hit = self.hit_test_local(x, y);
-        let in_middle_area = matches!(hit, Some(HitTarget::Item(_)))
-            || self.surface.middle_pill.contains(x, y);
-        self.pointer_in_dock = hit.is_some();
+        let over_apps = self.is_over_app_strip(x, y);
+        self.pointer_in_dock = hit.is_some() || over_apps;
 
-        if in_middle_area {
+        if over_apps {
             self.presence.set_target(1.0);
         } else {
             self.presence.set_target(0.0);

@@ -17,16 +17,25 @@ impl MagnifyStrength {
     pub const fn peak(self) -> f32 {
         match self {
             MagnifyStrength::Off => 1.0,
-            MagnifyStrength::Subtle => 1.28,
-            MagnifyStrength::Full => 1.55,
+            MagnifyStrength::Subtle => 1.38,
+            MagnifyStrength::Full => 1.80,
+        }
+    }
+
+    /// Extra outward pop-out bulge (logical px) away from the screen edge at peak hover.
+    pub const fn pop_lift(self) -> f32 {
+        match self {
+            MagnifyStrength::Off => 0.0,
+            MagnifyStrength::Subtle => 5.0,
+            MagnifyStrength::Full => 10.0,
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             MagnifyStrength::Off => "Off",
-            MagnifyStrength::Subtle => "Subtle (1.28x)",
-            MagnifyStrength::Full => "Full (1.55x)",
+            MagnifyStrength::Subtle => "Subtle (1.38x)",
+            MagnifyStrength::Full => "Full (1.80x)",
         }
     }
 }
@@ -39,7 +48,7 @@ pub enum SlotKind {
 }
 
 /// Reach of the magnification bell to each side, measured in icon slots.
-pub const REACH_SLOTS: f32 = 2.5;
+pub const REACH_SLOTS: f32 = 3.0;
 /// Base gap between adjacent slots (logical px).
 pub const ICON_GAP: f32 = 8.0;
 /// Separator thickness along the dock's long axis (logical px).
@@ -60,6 +69,12 @@ pub fn bell(distance: f32, reach: f32) -> f32 {
 pub fn scale_factor(distance: f32, icon_size: f32, strength: MagnifyStrength, presence: f32) -> f32 {
     let reach = REACH_SLOTS * (icon_size + ICON_GAP);
     1.0 + (strength.peak() - 1.0) * presence.clamp(0.0, 1.0) * bell(distance, reach)
+}
+
+/// Outward pop-out bulge offset (logical px) for an icon whose rest center is `distance` px from pointer.
+pub fn lift_offset(distance: f32, icon_size: f32, strength: MagnifyStrength, presence: f32) -> f32 {
+    let reach = REACH_SLOTS * (icon_size + ICON_GAP);
+    strength.pop_lift() * presence.clamp(0.0, 1.0) * bell(distance, reach)
 }
 
 /// Computes the rest positions (offset from strip start, extent) for each slot.
@@ -267,7 +282,7 @@ mod tests {
         let center_1 = rest[1].0 + rest[1].1 * 0.5;
         let (mag, mag_len) = magnified_spans(&slots, 46.0, MagnifyStrength::Full, Some(center_1), 1.0, None);
         assert!(mag_len > rest_len);
-        assert!((mag[1].1 - 46.0 * 1.55).abs() < 0.01);
+        assert!((mag[1].1 - 46.0 * 1.80).abs() < 0.01);
         for pair in mag.windows(2) {
             assert!(pair[0].0 + pair[0].1 <= pair[1].0 + 0.01, "slots must not overlap");
         }

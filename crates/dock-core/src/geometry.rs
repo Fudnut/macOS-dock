@@ -242,7 +242,7 @@ pub struct LayoutParams {
 
 /// Thickness of the main glass pill perpendicular to the dock edge (logical px).
 pub fn pill_thickness(icon_size: f32) -> f32 {
-    icon_size + 22.0
+    icon_size + 16.0
 }
 
 /// Thickness of the side islands perpendicular to the dock edge (logical px).
@@ -267,10 +267,10 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
     let main_thick_px = px(main_thick_l, s);
     let side_thick_px = px(side_thick_l, s);
 
-    // Extra inward space so magnified icons pop out of the pill + hover caption fits cleanly.
-    let mag_extra_l = (p.icon_size * (p.peak_factor - 1.0)).max(0.0);
-    let caption_extra_l = 40.0;
-    let headroom_px = px(mag_extra_l + caption_extra_l + 10.0, s);
+    // Extra inward space so magnified + lifted icons pop boldly out of the pill + hover caption fits cleanly.
+    let mag_extra_l = (p.icon_size * (p.peak_factor - 1.0)).max(0.0) + 14.0;
+    let caption_extra_l = 42.0;
+    let headroom_px = px(mag_extra_l + caption_extra_l + 14.0, s);
 
     // Reserved AppBar thickness = pill thickness + 2 * edge_gap (symmetrical gap above & below pill).
     let reserved_thickness = main_thick_px + edge_gap_px * 2;
