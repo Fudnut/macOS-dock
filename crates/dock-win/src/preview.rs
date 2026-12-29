@@ -23,22 +23,24 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HWND_TOPMOST, IDC_ARROW,
-    LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos,
-    ShowWindow, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    IsWindowVisible, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
 use crate::actions::{close_window, focus_window};
 use crate::to_wide;
 
-const CARD_W: i32 = 228;
-const CARD_H: i32 = 162;
-const CARD_PAD: i32 = 10;
-const TITLE_H: i32 = 28;
-const MAX_CARDS: usize = 4;
+const WM_MOUSELEAVE: u32 = 0x02A3;
+const BASE_CARD_W: f32 = 216.0;
+const BASE_CARD_H: f32 = 154.0;
+const BASE_CARD_PAD: f32 = 10.0;
+const BASE_TITLE_H: f32 = 26.0;
+const MAX_CARDS: usize = 6;
 
 struct CardEntry {
     hwnd: isize,
@@ -50,18 +52,24 @@ struct CardEntry {
 
 struct PreviewState {
     light_theme: bool,
+    scale: f32,
+    title_h: i32,
     cards: Vec<CardEntry>,
     hover_card: Option<usize>,
     hover_close: Option<usize>,
+    tracking_mouse: bool,
 }
 
 thread_local! {
     static PREVIEW_STATE: RefCell<PreviewState> = const {
         RefCell::new(PreviewState {
             light_theme: false,
+            scale: 1.0,
+            title_h: 26,
             cards: Vec::new(),
             hover_card: None,
             hover_close: None,
+            tracking_mouse: false,
         })
     };
 }
@@ -80,10 +88,12 @@ unsafe extern "system" fn preview_wndproc(
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let changed = PREVIEW_STATE.with(|s| {
+            let (changed, need_track) = PREVIEW_STATE.with(|s| {
                 let Ok(mut st) = s.try_borrow_mut() else {
-                    return false;
+                    return (false, false);
                 };
+                let need_t = !st.tracking_mouse;
+                st.tracking_mouse = true;
                 let mut hc = None;
                 let mut hclose = None;
                 for (i, c) in st.cards.iter().enumerate() {
@@ -98,6 +108,35 @@ unsafe extern "system" fn preview_wndproc(
                 let diff = hc != st.hover_card || hclose != st.hover_close;
                 st.hover_card = hc;
                 st.hover_close = hclose;
+                (diff, need_t)
+            });
+            if need_track {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe {
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+            }
+            if changed {
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            let changed = PREVIEW_STATE.with(|s| {
+                let Ok(mut st) = s.try_borrow_mut() else {
+                    return false;
+                };
+                st.tracking_mouse = false;
+                let diff = st.hover_card.is_some() || st.hover_close.is_some();
+                st.hover_card = None;
+                st.hover_close = None;
                 diff
             });
             if changed {
@@ -157,8 +196,9 @@ unsafe extern "system" fn preview_wndproc(
                     FillRect(hdc, &client, bg);
                     let _ = DeleteObject(HGDIOBJ(bg.0));
 
+                    let font_px = -((13.0 * st.scale).round() as i32).max(12);
                     let font = CreateFontW(
-                        -13,
+                        font_px,
                         0,
                         0,
                         0,
@@ -196,7 +236,7 @@ unsafe extern "system" fn preview_wndproc(
                             left: c.card_rect.left + 8,
                             top: c.card_rect.top + 2,
                             right: c.close_rect.left - 4,
-                            bottom: c.card_rect.top + TITLE_H,
+                            bottom: c.card_rect.top + st.title_h,
                         };
                         let mut title_w = to_wide(&c.title);
                         DrawTextW(
@@ -229,6 +269,7 @@ pub struct HoverPreview {
     visible: bool,
     showing_app_id: Option<String>,
     screen_rect: Rect,
+    anchor_rect: Rect,
 }
 
 impl HoverPreview {
@@ -272,16 +313,40 @@ impl HoverPreview {
                 visible: false,
                 showing_app_id: None,
                 screen_rect: Rect::default(),
+                anchor_rect: Rect::default(),
             })
         }
     }
 
     pub fn is_visible(&self) -> bool {
-        self.visible
+        self.visible && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+    }
+
+    /// Reconciles cached state if the popup closed itself on a card/close click.
+    pub fn sync_visible(&mut self) {
+        if self.visible && !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            self.unregister_all();
+            self.visible = false;
+            self.showing_app_id = None;
+        }
+    }
+
+    pub fn showing_app_id(&self) -> Option<&str> {
+        self.is_visible()
+            .then_some(self.showing_app_id.as_deref())
+            .flatten()
+    }
+
+    pub fn screen_rect(&self) -> Rect {
+        self.screen_rect
+    }
+
+    pub fn anchor_rect(&self) -> Rect {
+        self.anchor_rect
     }
 
     pub fn contains_screen_point(&self, x: i32, y: i32) -> bool {
-        self.visible && self.screen_rect.contains(x, y)
+        self.is_visible() && self.screen_rect.contains(x, y)
     }
 
     fn unregister_all(&self) {
@@ -296,6 +361,7 @@ impl HoverPreview {
             }
             st.hover_card = None;
             st.hover_close = None;
+            st.tracking_mouse = false;
         });
     }
 
@@ -306,22 +372,33 @@ impl HoverPreview {
         anchor_screen: Rect,
         edge: DockEdge,
         monitor: Rect,
+        scale: f32,
         light_theme: bool,
     ) {
+        self.sync_visible();
         if windows.is_empty() {
             self.hide();
             return;
         }
-        if self.visible && self.showing_app_id.as_deref() == Some(app_id) {
+        if self.is_visible() && self.showing_app_id.as_deref() == Some(app_id) {
             return;
         }
 
         self.unregister_all();
 
+        let s = scale.max(1.0);
         let count = windows.len().min(MAX_CARDS);
-        let popup_w = CARD_PAD + count as i32 * (CARD_W + CARD_PAD);
-        let popup_h = CARD_H + CARD_PAD * 2;
-        let rect = place_popup_inward(anchor_screen, popup_w, popup_h, 12, edge, monitor);
+        let card_pad = (BASE_CARD_PAD * s).round() as i32;
+        let max_avail_w = (monitor.width() - 32 - card_pad * (count as i32 + 1)).max(120);
+        let card_w = ((BASE_CARD_W * s).round() as i32).min(max_avail_w / count as i32);
+        let card_h = (BASE_CARD_H * s).round() as i32;
+        let title_h = (BASE_TITLE_H * s).round() as i32;
+        let close_sz = (20.0 * s).round() as i32;
+        let gap = (8.0 * s).round() as i32;
+
+        let popup_w = card_pad + count as i32 * (card_w + card_pad);
+        let popup_h = card_h + card_pad * 2;
+        let rect = place_popup_inward(anchor_screen, popup_w, popup_h, gap, edge, monitor);
 
         unsafe {
             let dark = BOOL::from(!light_theme);
@@ -343,24 +420,24 @@ impl HoverPreview {
 
             let mut cards = Vec::with_capacity(count);
             for (i, w) in windows.iter().take(count).enumerate() {
-                let cx = CARD_PAD + i as i32 * (CARD_W + CARD_PAD);
-                let cy = CARD_PAD;
+                let cx = card_pad + i as i32 * (card_w + card_pad);
+                let cy = card_pad;
                 let card_rect = RECT {
                     left: cx,
                     top: cy,
-                    right: cx + CARD_W,
-                    bottom: cy + CARD_H,
+                    right: cx + card_w,
+                    bottom: cy + card_h,
                 };
                 let close_rect = RECT {
-                    left: card_rect.right - 24,
-                    top: card_rect.top + 3,
+                    left: card_rect.right - close_sz - 4,
+                    top: card_rect.top + (title_h - close_sz).max(2) / 2,
                     right: card_rect.right - 4,
-                    bottom: card_rect.top + 23,
+                    bottom: card_rect.top + (title_h - close_sz).max(2) / 2 + close_sz,
                 };
 
                 let thumb_area = RECT {
                     left: card_rect.left + 6,
-                    top: card_rect.top + TITLE_H + 2,
+                    top: card_rect.top + title_h + 2,
                     right: card_rect.right - 6,
                     bottom: card_rect.bottom - 6,
                 };
@@ -403,7 +480,12 @@ impl HoverPreview {
             PREVIEW_STATE.with(|s| {
                 let mut st = s.borrow_mut();
                 st.light_theme = light_theme;
+                st.scale = scale.max(1.0);
+                st.title_h = title_h;
                 st.cards = cards;
+                st.hover_card = None;
+                st.hover_close = None;
+                st.tracking_mouse = false;
             });
 
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -413,6 +495,7 @@ impl HoverPreview {
         self.visible = true;
         self.showing_app_id = Some(app_id.to_string());
         self.screen_rect = rect;
+        self.anchor_rect = anchor_screen;
         let _ = POINT::default();
     }
 

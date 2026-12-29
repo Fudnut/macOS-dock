@@ -2,6 +2,13 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.9] - 2026-12-30
+
+### Fixed
+- **Stable Multi-Window Hover Previews (`crates/dock-core/src/geometry.rs`, `crates/dock-win/src/preview.rs`, `crates/macos-dock/src/app.rs`):** Added a unit-tested diagonal aiming corridor (`point_in_preview_corridor`, covering the gap bridge and triangle from the hovered icon to the full preview card span on all 4 edges) plus a 450 ms dismiss grace timer and 320 ms app-switch delay—eliminating abrupt preview dismissal when moving across the gap or diagonally toward leftmost/rightmost cards for multi-window apps (File Explorer, Command Prompt, PowerShell).
+- **Preview Card DPI Scaling, Capacity & State Sync (`crates/dock-win/src/preview.rs`):** Scaled preview card dimensions and fonts by monitor DPI, increased visible window previews from 4 to 6 (auto-fitting monitor width), added `WM_MOUSELEAVE` hover clearing, and synced visibility state after clicking a card or `×`.
+- **Dock Settings Foreground Focus (`crates/macos-dock/src/settings_ui.rs`):** Used `focus_window()` when opening Dock Settings so it reliably appears on top of overlapping windows.
+
 ## [0.1.8] - 2026-12-30
 
 ### Added

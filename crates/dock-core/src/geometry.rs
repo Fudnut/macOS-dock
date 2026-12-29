@@ -414,6 +414,137 @@ pub fn place_popup_inward(
     Rect::from_xywh(x, y, popup_w, popup_h)
 }
 
+fn point_in_triangle(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> bool {
+    let cross = |x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64| -> i64 {
+        (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
+    };
+    let d1 = cross(px, py, ax, ay, bx, by);
+    let d2 = cross(px, py, bx, by, cx, cy);
+    let d3 = cross(px, py, cx, cy, ax, ay);
+    let has_neg = d1 < 0 || d2 < 0 || d3 < 0;
+    let has_pos = d1 > 0 || d2 > 0 || d3 > 0;
+    !(has_neg && has_pos)
+}
+
+/// Returns `true` if screen point `(x, y)` lies inside the preview popup (with halo),
+/// over the anchored dock icon, inside the direct gap bridge, or inside the diagonal
+/// aiming triangle from the anchor icon to the popup's full span.
+///
+/// This prevents multi-window hover previews from disappearing when the user moves
+/// slowly across the gap or diagonally toward the leftmost/rightmost preview card.
+pub fn point_in_preview_corridor(
+    anchor: Rect,
+    popup: Rect,
+    edge: DockEdge,
+    x: i32,
+    y: i32,
+) -> bool {
+    let popup_pad = 14;
+    let popup_halo = Rect::new(
+        popup.left - popup_pad,
+        popup.top - popup_pad,
+        popup.right + popup_pad,
+        popup.bottom + popup_pad,
+    );
+    if popup_halo.contains(x, y) {
+        return true;
+    }
+
+    let anchor_pad = 8;
+    let anchor_halo = Rect::new(
+        anchor.left - anchor_pad,
+        anchor.top - anchor_pad,
+        anchor.right + anchor_pad,
+        anchor.bottom + anchor_pad,
+    );
+    if anchor_halo.contains(x, y) {
+        return true;
+    }
+
+    let acx = (anchor.left + anchor.right) / 2;
+    let acy = (anchor.top + anchor.bottom) / 2;
+    let tri_pad = 24;
+
+    match edge {
+        DockEdge::Top => {
+            let bridge = Rect::new(
+                anchor.left - anchor_pad,
+                anchor.top,
+                anchor.right + anchor_pad,
+                popup.bottom + popup_pad,
+            );
+            bridge.contains(x, y)
+                || point_in_triangle(
+                    x as i64,
+                    y as i64,
+                    acx as i64,
+                    anchor.top as i64,
+                    (popup.left - tri_pad) as i64,
+                    popup.top as i64,
+                    (popup.right + tri_pad) as i64,
+                    popup.top as i64,
+                )
+        }
+        DockEdge::Bottom => {
+            let bridge = Rect::new(
+                anchor.left - anchor_pad,
+                popup.top - popup_pad,
+                anchor.right + anchor_pad,
+                anchor.bottom,
+            );
+            bridge.contains(x, y)
+                || point_in_triangle(
+                    x as i64,
+                    y as i64,
+                    acx as i64,
+                    anchor.bottom as i64,
+                    (popup.left - tri_pad) as i64,
+                    popup.bottom as i64,
+                    (popup.right + tri_pad) as i64,
+                    popup.bottom as i64,
+                )
+        }
+        DockEdge::Left => {
+            let bridge = Rect::new(
+                anchor.left,
+                anchor.top - anchor_pad,
+                popup.right + popup_pad,
+                anchor.bottom + anchor_pad,
+            );
+            bridge.contains(x, y)
+                || point_in_triangle(
+                    x as i64,
+                    y as i64,
+                    anchor.left as i64,
+                    acy as i64,
+                    popup.left as i64,
+                    (popup.top - tri_pad) as i64,
+                    popup.left as i64,
+                    (popup.bottom + tri_pad) as i64,
+                )
+        }
+        DockEdge::Right => {
+            let bridge = Rect::new(
+                popup.left - popup_pad,
+                anchor.top - anchor_pad,
+                anchor.right,
+                anchor.bottom + anchor_pad,
+            );
+            bridge.contains(x, y)
+                || point_in_triangle(
+                    x as i64,
+                    y as i64,
+                    anchor.right as i64,
+                    acy as i64,
+                    popup.right as i64,
+                    (popup.top - tri_pad) as i64,
+                    popup.right as i64,
+                    (popup.bottom + tri_pad) as i64,
+                )
+        }
+    }
+}
+
 /// Returns the monitor work area remaining after reserving `thickness` pixels along `edge`.
 pub fn monitor_less_band(monitor: Rect, thickness: i32, edge: DockEdge) -> Rect {
     let t = thickness.max(1);
@@ -529,5 +660,41 @@ mod tests {
         let right_anchor = Rect::new(1850, 500, 1914, 560);
         let p_right = place_popup_inward(right_anchor, 220, 140, 10, DockEdge::Right, mon);
         assert_eq!(p_right.right, right_anchor.left - 10);
+    }
+
+    #[test]
+    fn preview_corridor_covers_gap_and_diagonal_path_on_all_edges() {
+        let mon = Rect::new(0, 0, 1920, 1080);
+
+        // Top edge with wide 4-card multi-window preview (e.g. File Explorer / PowerShell)
+        let top_anchor = Rect::new(920, 8, 990, 90);
+        let top_popup = place_popup_inward(top_anchor, 900, 180, 10, DockEdge::Top, mon);
+        // Inside gap directly below icon
+        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 955, 95));
+        // Moving diagonally down-left toward Card #1 (outside anchor X, above popup top)
+        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 740, 85));
+        // Moving diagonally down-right toward Card #4
+        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 1180, 85));
+        // Inside popup itself
+        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 600, 180));
+        // Far away from both dock and popup
+        assert!(!point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 100, 600));
+
+        // Bottom edge diagonal path upward
+        let bot_anchor = Rect::new(920, 990, 990, 1072);
+        let bot_popup = place_popup_inward(bot_anchor, 900, 180, 10, DockEdge::Bottom, mon);
+        assert!(point_in_preview_corridor(bot_anchor, bot_popup, DockEdge::Bottom, 740, 995));
+        assert!(!point_in_preview_corridor(bot_anchor, bot_popup, DockEdge::Bottom, 100, 400));
+
+        // Left & Right edges
+        let left_anchor = Rect::new(8, 500, 90, 570);
+        let left_popup = place_popup_inward(left_anchor, 240, 400, 10, DockEdge::Left, mon);
+        assert!(point_in_preview_corridor(left_anchor, left_popup, DockEdge::Left, 95, 535));
+        assert!(!point_in_preview_corridor(left_anchor, left_popup, DockEdge::Left, 900, 535));
+
+        let right_anchor = Rect::new(1830, 500, 1912, 570);
+        let right_popup = place_popup_inward(right_anchor, 240, 400, 10, DockEdge::Right, mon);
+        assert!(point_in_preview_corridor(right_anchor, right_popup, DockEdge::Right, 1825, 535));
+        assert!(!point_in_preview_corridor(right_anchor, right_popup, DockEdge::Right, 900, 535));
     }
 }

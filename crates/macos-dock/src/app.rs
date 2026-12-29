@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use dock_core::config::{DockConfig, DockStyle};
 use dock_core::geometry::{
     DockEdge, DockSurfaceLayout, LayoutParams, Rect, RectF, compute_surface_layout,
+    point_in_preview_corridor,
 };
 use dock_core::magnify::{
     SlotKind, Spring, launch_bounce_offset, lift_offset, magnified_spans, rest_spans,
@@ -158,6 +159,7 @@ pub struct DockApp {
     last_frame: Instant,
     hovered: Option<HitTarget>,
     hover_started: Option<Instant>,
+    preview_leave_at: Option<Instant>,
     drag: Option<DragState>,
     bounce: Option<BounceAnim>,
     menu_open: bool,
@@ -322,6 +324,7 @@ impl DockApp {
             last_frame: Instant::now(),
             hovered: None,
             hover_started: None,
+            preview_leave_at: None,
             drag: None,
             bounce: None,
             menu_open: false,
@@ -1188,6 +1191,23 @@ impl DockApp {
         let Some((cx, cy)) = cursor_pos() else {
             return false;
         };
+        // When the cursor is actively over the hover preview popup selecting a window card,
+        // keep the dock calm without firing spurious hover switches underneath the popup.
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.contains_screen_point(cx, cy))
+        {
+            if self.pointer_in_dock || self.hovered.is_some() || self.presence.target > 0.0 {
+                self.pointer_in_dock = false;
+                self.pointer_local = None;
+                self.hovered = None;
+                self.hover_started = None;
+                self.presence.set_target(0.0);
+                return true;
+            }
+            return false;
+        }
         let wr = self.surface.window_rect;
         let lx = (cx - wr.left) as f32;
         let ly = (cy - wr.top) as f32;
@@ -1218,17 +1238,6 @@ impl DockApp {
                 self.hovered = hit;
                 self.hover_started = hit.map(|_| Instant::now());
                 changed = true;
-                if let Some(ref mut prev) = self.preview
-                    && prev.is_visible()
-                {
-                    let stay = match hit {
-                        Some(HitTarget::Item(idx)) => matches!(self.items.get(idx), Some(DockItem::App(a)) if a.is_running()),
-                        _ => false,
-                    };
-                    if !stay {
-                        prev.hide();
-                    }
-                }
             }
         } else if self.pointer_in_dock || self.hovered.is_some() || self.presence.target > 0.0 {
             self.pointer_in_dock = false;
@@ -1241,6 +1250,124 @@ impl DockApp {
         changed
     }
 
+    fn update_hover_preview(&mut self, now: Instant) -> bool {
+        let was_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
+        if !self.config.show_hover_previews || self.menu_open || self.drag.is_some() {
+            if let Some(ref mut prev) = self.preview {
+                prev.hide();
+            }
+            self.preview_leave_at = None;
+            return was_vis;
+        }
+        if let Some(ref mut prev) = self.preview {
+            prev.sync_visible();
+        }
+
+        let Some((cx, cy)) = cursor_pos() else {
+            return was_vis != self.preview.as_ref().is_some_and(|p| p.is_visible());
+        };
+
+        let hovered_running = match (self.hovered, self.hover_started) {
+            (Some(HitTarget::Item(idx)), Some(started)) => {
+                if let (Some(DockItem::App(app)), Some(slot)) =
+                    (self.items.get(idx), self.slots.get(idx))
+                    && app.is_running()
+                {
+                    Some((
+                        app.id.clone(),
+                        app.windows.clone(),
+                        slot.rect.to_screen_rect(
+                            self.surface.window_rect.left,
+                            self.surface.window_rect.top,
+                        ),
+                        started,
+                    ))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        let prev_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
+        if prev_vis {
+            let (showing_id, anchor_rc, popup_rc, in_popup) = {
+                let p = self.preview.as_ref().expect("visible preview");
+                (
+                    p.showing_app_id().map(str::to_string),
+                    p.anchor_rect(),
+                    p.screen_rect(),
+                    p.contains_screen_point(cx, cy),
+                )
+            };
+
+            // 1. If the user deliberately rests on a *different* running app icon (not while
+            //    actively inside the preview popup), switch cleanly after 320 ms.
+            if !in_popup
+                && let Some((ref app_id, ref windows, anchor, started)) = hovered_running
+                && showing_id.as_deref() != Some(app_id.as_str())
+                && now.duration_since(started).as_millis() >= 320
+            {
+                if let Some(ref mut prev) = self.preview {
+                    prev.show(
+                        app_id,
+                        windows,
+                        anchor,
+                        self.config.edge,
+                        self.monitor.rect,
+                        self.monitor.scale(),
+                        self.status.light_theme,
+                    );
+                }
+                self.preview_leave_at = None;
+                return true;
+            }
+
+            // 2. Keep the preview locked open while the cursor is inside the popup halo,
+            //    on the anchored icon, crossing the gap bridge, or moving diagonally through
+            //    the safe aiming corridor toward any multi-window card.
+            let on_same_app = hovered_running
+                .as_ref()
+                .is_some_and(|(id, _, _, _)| showing_id.as_deref() == Some(id.as_str()));
+            let in_corridor =
+                point_in_preview_corridor(anchor_rc, popup_rc, self.config.edge, cx, cy);
+
+            if in_popup || on_same_app || in_corridor {
+                self.preview_leave_at = None;
+            } else {
+                // 3. Grace timer (450 ms) before dismissing once cursor genuinely leaves safe zone.
+                let left_at = *self.preview_leave_at.get_or_insert(now);
+                if now.duration_since(left_at).as_millis() >= 450 {
+                    if let Some(ref mut prev) = self.preview {
+                        prev.hide();
+                    }
+                    self.preview_leave_at = None;
+                    return true;
+                }
+            }
+        } else {
+            self.preview_leave_at = None;
+            // Open preview after 300 ms hover over any running app icon.
+            if let Some((ref app_id, ref windows, anchor, started)) = hovered_running
+                && now.duration_since(started).as_millis() >= 300
+                && let Some(ref mut prev) = self.preview
+            {
+                prev.show(
+                    app_id,
+                    windows,
+                    anchor,
+                    self.config.edge,
+                    self.monitor.rect,
+                    self.monitor.scale(),
+                    self.status.light_theme,
+                );
+                return true;
+            }
+        }
+
+        was_vis != self.preview.as_ref().is_some_and(|p| p.is_visible())
+    }
+
     fn on_anim_tick(&mut self) {
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32();
@@ -1251,31 +1378,9 @@ impl DockApp {
         let h_moving = self.hide_spring.step(dt);
         let bouncing = self.bounce.is_some();
 
-        // Check delayed hover preview trigger (320ms hover over a running app).
-        if self.config.show_hover_previews
-            && !self.menu_open
-            && self.drag.is_none()
-            && let (Some(HitTarget::Item(idx)), Some(started)) = (self.hovered, self.hover_started)
-            && now.duration_since(started).as_millis() >= 320
-            && let (Some(DockItem::App(app)), Some(slot)) = (self.items.get(idx), self.slots.get(idx))
-            && app.is_running()
-        {
-            let anchor = slot
-                .rect
-                .to_screen_rect(self.surface.window_rect.left, self.surface.window_rect.top);
-            if let Some(ref mut prev) = self.preview {
-                prev.show(
-                    &app.id,
-                    &app.windows,
-                    anchor,
-                    self.config.edge,
-                    self.monitor.rect,
-                    self.status.light_theme,
-                );
-            }
-        }
+        let preview_changed = self.update_hover_preview(now);
 
-        if cursor_changed || p_moving || h_moving || bouncing {
+        if cursor_changed || p_moving || h_moving || bouncing || preview_changed {
             self.relayout_and_render(h_moving);
         }
     }
@@ -1284,17 +1389,6 @@ impl DockApp {
         let Some((cx, cy)) = cursor_pos() else {
             return;
         };
-
-        // Hide hover preview once cursor leaves both the dock and the preview popup.
-        if let Some(ref mut prev) = self.preview
-            && prev.is_visible()
-        {
-            let in_prev = prev.contains_screen_point(cx, cy);
-            let in_dock_win = self.surface.window_rect.contains(cx, cy);
-            if !in_prev && !in_dock_win {
-                prev.hide();
-            }
-        }
 
         if !self.config.auto_hide || self.fullscreen_active {
             if self.hide_spring.target != 0.0 {
@@ -1314,7 +1408,7 @@ impl DockApp {
         let keep_open = self.pointer_in_dock
             || self.menu_open
             || self.drag.is_some()
-            || self.preview.as_ref().is_some_and(|p| p.contains_screen_point(cx, cy))
+            || self.preview.as_ref().is_some_and(|p| p.is_visible())
             || self.tray_popup.as_ref().is_some_and(|t| t.is_visible());
 
         if at_edge || keep_open {
@@ -1401,18 +1495,6 @@ impl DockApp {
         if hit != self.hovered {
             self.hovered = hit;
             self.hover_started = hit.map(|_| Instant::now());
-            // Hide preview if moved to a different item or non-app target.
-            if let Some(ref mut prev) = self.preview
-                && prev.is_visible()
-            {
-                let stay = match hit {
-                    Some(HitTarget::Item(idx)) => matches!(self.items.get(idx), Some(DockItem::App(a)) if a.is_running()),
-                    _ => false,
-                };
-                if !stay {
-                    prev.hide();
-                }
-            }
         }
 
         self.relayout_and_render(false);

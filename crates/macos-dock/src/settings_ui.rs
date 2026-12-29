@@ -22,8 +22,8 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_GROUPBOX,
     BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, HMENU, IDC_ARROW,
-    IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
+    IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
     WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL,
     WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
     WS_VISIBLE,
@@ -298,8 +298,8 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
     {
         unsafe {
             let _ = ShowWindow(h, SW_SHOW);
-            let _ = SetForegroundWindow(h);
         }
+        dock_win::actions::focus_window(h.0 as isize);
         return;
     }
 
@@ -551,6 +551,6 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
         });
 
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
+        dock_win::actions::focus_window(hwnd.0 as isize);
     }
 }
