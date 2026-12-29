@@ -156,7 +156,7 @@ dependencies = [
 
 [[package]]
 name = "dock-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs",
  "serde",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "dock-guard"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dock-core",
  "windows",
@@ -174,7 +174,7 @@ dependencies = [
 
 [[package]]
 name = "dock-win"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -375,7 +375,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "macos-dock"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "dock-core",

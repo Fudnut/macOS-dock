@@ -24,6 +24,9 @@ pub struct ShellStateFile {
     pub pending_restore: bool,
     /// User's original Explorer taskbar auto-hide flag prior to macOS-dock enabling auto-hide.
     pub original_autohide: Option<bool>,
+    /// User's original Windows 11 `SearchboxTaskbarMode` DWORD when switched from taskbar search box (`>= 2`) to flyout search box (`1`).
+    #[serde(default)]
+    pub original_searchbox_mode: Option<u32>,
     pub hidden_windows: Vec<HiddenWindowRecord>,
 }
 
@@ -76,6 +79,7 @@ mod tests {
             host_pid: 4242,
             pending_restore: true,
             original_autohide: Some(false),
+            original_searchbox_mode: Some(2),
             hidden_windows: vec![HiddenWindowRecord {
                 handle: 0x1234,
                 class: "Shell_TrayWnd".into(),

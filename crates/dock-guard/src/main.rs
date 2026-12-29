@@ -14,7 +14,10 @@ use std::time::Duration;
 
 use dock_core::config::DockConfig;
 use dock_core::guard_state::{ShellStateFile, is_taskbar_class};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::{
     EVENT_MODIFY_STATE, GetProcessTimes, INFINITE, OpenEventW, OpenProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent,
@@ -24,8 +27,9 @@ use windows::Win32::UI::Shell::{
     ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
+    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, WM_SETTINGCHANGE,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -138,6 +142,46 @@ fn restore_autohide_if_recorded(original_autohide: Option<bool>, primary_tray: O
     }
 }
 
+fn restore_searchbox_mode_if_recorded(original_mode: Option<u32>) {
+    let Some(mode) = original_mode else {
+        return;
+    };
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Search");
+    let val_name = to_wide("SearchboxTaskbarMode");
+    let param = to_wide("ImmersiveColorSet");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_ok()
+        {
+            let bytes = mode.to_le_bytes();
+            let _ = RegSetValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                Some(0),
+                REG_DWORD,
+                Some(&bytes),
+            );
+            let _ = RegCloseKey(hkey);
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(param.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
+            );
+        }
+    }
+}
+
 fn restore_all(state_dir: &Path) {
     let state = ShellStateFile::load_from(state_dir);
 
@@ -218,9 +262,10 @@ fn restore_all(state_dir: &Path) {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    // 3. Restore original Explorer taskbar auto-hide setting.
+    // 3. Restore original Explorer taskbar auto-hide setting and taskbar search box mode.
     if let Some(ref st) = state {
         restore_autohide_if_recorded(st.original_autohide, primary_tray);
+        restore_searchbox_mode_if_recorded(st.original_searchbox_mode);
     }
 
     // 4. Clear pending restore state file.

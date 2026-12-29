@@ -18,7 +18,11 @@ use std::time::Duration;
 
 use dock_core::config::DockConfig;
 use dock_core::guard_state::{HiddenWindowRecord, ShellStateFile, is_taskbar_class};
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
+    RegCloseKey, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+};
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
@@ -27,9 +31,9 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SWP_ASYNCWINDOWPOS,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetWindowPos,
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
+    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, WM_SETTINGCHANGE,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -177,6 +181,74 @@ fn set_explorer_autohide(enable: bool) -> bool {
     true
 }
 
+const SEARCH_REG_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Search";
+const SEARCH_MODE_VALUE: &str = "SearchboxTaskbarMode";
+
+fn get_searchbox_taskbar_mode() -> Option<u32> {
+    let subkey = to_wide(SEARCH_REG_SUBKEY);
+    let val_name = to_wide(SEARCH_MODE_VALUE);
+    let mut data: u32 = 0;
+    let mut size: u32 = size_of::<u32>() as u32;
+    let mut kind = REG_VALUE_TYPE(REG_DWORD.0);
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(val_name.as_ptr()),
+            RRF_RT_REG_DWORD,
+            Some(&mut kind),
+            Some((&raw mut data).cast()),
+            Some(&mut size),
+        )
+        .is_ok()
+        .then_some(data)
+    }
+}
+
+/// Switches Windows 11 `SearchboxTaskbarMode` and broadcasts `WM_SETTINGCHANGE` so `SearchHost`
+/// immediately updates whether the search input box renders inside the popup (`1`) or in the taskbar (`>= 2`).
+fn set_searchbox_taskbar_mode(mode: u32) -> bool {
+    let subkey = to_wide(SEARCH_REG_SUBKEY);
+    let val_name = to_wide(SEARCH_MODE_VALUE);
+    let param = to_wide("ImmersiveColorSet");
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_SET_VALUE,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let bytes = mode.to_le_bytes();
+        let ok = RegSetValueExW(
+            hkey,
+            PCWSTR(val_name.as_ptr()),
+            Some(0),
+            REG_DWORD,
+            Some(&bytes),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if ok {
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(param.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                500,
+                None,
+            );
+        }
+        ok
+    }
+}
+
 fn set_window_visibility(hwnd: HWND, visible: bool) {
     let flag = if visible {
         SWP_SHOWWINDOW
@@ -218,10 +290,13 @@ pub fn emergency_restore_all(state_dir: &Path) {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-    if let Some(st) = state
-        && let Some(orig) = st.original_autohide
-    {
-        set_explorer_autohide(orig);
+    if let Some(st) = state {
+        if let Some(orig) = st.original_autohide {
+            set_explorer_autohide(orig);
+        }
+        if let Some(orig_search) = st.original_searchbox_mode {
+            set_searchbox_taskbar_mode(orig_search);
+        }
     }
     ShellStateFile::clear_in(state_dir);
 }
@@ -281,6 +356,7 @@ pub struct TaskbarController {
     guard: Option<RunningGuard>,
     active: bool,
     original_autohide: Option<bool>,
+    original_searchbox_mode: Option<u32>,
     hidden_records: Vec<HiddenWindowRecord>,
 }
 
@@ -292,6 +368,7 @@ impl TaskbarController {
             guard: None,
             active: false,
             original_autohide: None,
+            original_searchbox_mode: None,
             hidden_records: Vec::new(),
         }
     }
@@ -390,10 +467,16 @@ impl TaskbarController {
         let guard = self.spawn_guard()?;
         self.guard = Some(guard);
 
-        // 2. Capture current Explorer taskbar windows and auto-hide preference.
+        // 2. Capture current Explorer taskbar windows, auto-hide preference, and taskbar search mode.
         let bars = find_explorer_taskbars();
         if self.original_autohide.is_none() {
             self.original_autohide = get_explorer_autohide();
+        }
+        if self.original_searchbox_mode.is_none()
+            && let Some(cur_mode) = get_searchbox_taskbar_mode()
+            && cur_mode >= 2
+        {
+            self.original_searchbox_mode = Some(cur_mode);
         }
         let records: Vec<HiddenWindowRecord> = bars
             .iter()
@@ -405,12 +488,13 @@ impl TaskbarController {
             })
             .collect();
 
-        // 3. Persist state file BEFORE hiding anything.
+        // 3. Persist state file BEFORE hiding anything or changing taskbar search mode.
         let state = ShellStateFile {
             version: ShellStateFile::CURRENT_VERSION,
             host_pid: std::process::id(),
             pending_restore: true,
             original_autohide: self.original_autohide,
+            original_searchbox_mode: self.original_searchbox_mode,
             hidden_windows: records.clone(),
         };
         if let Err(e) = state.save_to(&self.state_dir) {
@@ -418,6 +502,13 @@ impl TaskbarController {
                 g.stop();
             }
             return Err(e);
+        }
+
+        // 3b. When Windows 11 uses a taskbar-embedded search box (`SearchboxTaskbarMode >= 2`),
+        // hiding `Shell_TrayWnd` hides the search input box so Win+S only shows Recent searches.
+        // Switching to `1` makes `SearchHost` render a full input field inside the Search flyout!
+        if self.original_searchbox_mode.is_some() {
+            set_searchbox_taskbar_mode(1);
         }
 
         // 4. Enable Explorer auto-hide so Explorer releases its bottom strip, freeing all 4 edges.
@@ -493,6 +584,7 @@ impl TaskbarController {
                 host_pid: std::process::id(),
                 pending_restore: true,
                 original_autohide: self.original_autohide,
+                original_searchbox_mode: self.original_searchbox_mode,
                 hidden_windows: records,
             };
             let _ = state.save_to(&self.state_dir);
@@ -537,6 +629,9 @@ impl TaskbarController {
 
         if let Some(orig) = self.original_autohide.take() {
             set_explorer_autohide(orig);
+        }
+        if let Some(orig_search) = self.original_searchbox_mode.take() {
+            set_searchbox_taskbar_mode(orig_search);
         }
         ShellStateFile::clear_in(&self.state_dir);
         self.hidden_records.clear();
