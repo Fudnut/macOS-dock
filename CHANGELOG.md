@@ -1,0 +1,27 @@
+# Changelog
+
+All notable changes to **macOS-dock for Windows 11** are documented in this file.
+
+## [0.1.2] - 2026-12-30
+
+### Added
+- **Clickable Tray Overflow Icon Grid (`crates/macos-dock/src/tray_popup.rs`):** Replaced the nested text submenu for hidden tray icons with a rounded Direct2D icon grid popup featuring live app tooltips—left-click opens, double-click triggers default action, right-click opens the app's native context menu, and clicking outside or pressing `Esc` dismisses cleanly.
+
+### Fixed
+- **Cross-Process Click-Through (`crates/macos-dock/src/app.rs`, `gfx.rs`):** Replaced reliance on `WM_NCHITTEST` (`HTTRANSPARENT`) with a dynamic kernel-level `SetWindowRgn` enclosing strictly the visible glass pill(s), active magnified icon bulge, and floating hover caption, plus true `SW_HIDE` when auto-hidden. Fixes other apps' minimize/maximize/close (`— ☐ ×`) buttons and browser tab close (`×`) buttons being blocked near the dock edge.
+- **Settings Window Truncation & Slider Rendering (`crates/macos-dock/src/settings_ui.rs`):** Made the Settings window DPI-scaled and centered on the primary monitor, expanded all behavior checkboxes to full width (with `24-hour clock`, `Glass shimmer`, and `Start on login` on a dedicated bottom row), initialized the background brush before creating controls, and switched trackbars to `TBS_NOTICKS` with `OPAQUE` background erase to eliminate black slider boxes and ghost thumbs.
+
+## [0.1.1] - 2026-12-30
+
+### Fixed
+- **Missing Windows 11 Search Input Field (`crates/dock-win/src/taskbar.rs`, `crates/dock-core/src/guard_state.rs`, `crates/dock-guard/src/main.rs`):** When Windows 11 uses `SearchboxTaskbarMode ≥ 2` (Search box embedded in Explorer's taskbar), hiding `Shell_TrayWnd` caused `Win+S` to open Recent Searches without a visible text field. The dock now saves `original_searchbox_mode` to `shell-state.json`, switches `SearchboxTaskbarMode` to `1` while the taskbar is hidden (rendering the full search input box at the top of the flyout), and unconditionally restores your original mode on clean exit or crash recovery.
+
+## [0.1.0] - 2026-12-29
+
+### Added
+- Native Rust Windows 11 macOS-style Liquid Glass dock (`Windows.UI.Composition` `CreateHostBackdropBrush` + Direct2D/DirectWrite) supporting **Top**, **Bottom**, **Left**, and **Right** screen edges.
+- Per-visual GPU sprite renderer (`128×128` cached icon surfaces) for locked 60 fps **1.80× fisheye wave magnification** with outward pop-out lift and ~0.5% idle CPU (background Recycle Bin polling & dirty-checked window refresh).
+- Switchable **Unified Single Pill** and **3 Floating Islands** layouts, drag-to-reorder pinned apps, drag-and-drop pinning, and automatic read-only Windows 11 taskbar pin import.
+- Real `Shell_TrayWnd` proxy System Tray host, live Core Audio Volume/Mute (with mouse-wheel control), Network status, Clock & Date, Downloads, Recycle Bin, and live DWM thumbnail hover previews.
+- Crash-safe Windows 11 taskbar hider protected by standalone out-of-job `macos-dock-guard.exe` watchdog.
+- WiX v5 per-user `.msi` installer (`packaging/msi/Product.wxs`), portable `.zip` installer scripts, and `packaging/build-release.ps1`.

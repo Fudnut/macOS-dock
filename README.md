@@ -1,39 +1,50 @@
 # macOS-dock for Windows 11
 
-A lightweight, native Rust macOS-style Liquid Glass dock and taskbar replacement built specifically for **Windows 11**.
+A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 11 taskbar replacement.
+
+![macOS Dock for Windows 11 — Liquid Glass & 1.80× Fisheye Wave Magnification](docs/dock-preview.png)
 
 ## Key Features
 
 - **All 4 Screen Edges (`Top`, `Bottom`, `Left`, `Right`)**
-  - Icons grow inward away from the active edge (upward on Bottom, **downward on Top**, rightward on Left, leftward on Right).
-  - Tooltips, live hover previews, and menus automatically orient inward.
+  - Icons swell and bulge outward away from the anchored edge (**downward on Top**, upward on Bottom, rightward on Left, leftward on Right).
+  - Floating hover captions, live window previews, tray overflow popups, and menus automatically orient inward.
+- **Locked 60 fps GPU Fisheye / Wave Magnification**
+  - Native `Windows.UI.Composition` Liquid Glass (`CreateHostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH`) with cached `128×128` per-icon GPU `SpriteVisual`s (`~0.5%` idle CPU, `< 1 ms` per animation frame).
+  - Smooth raised-cosine bell magnification (`Off`, `Subtle 1.38×`, `Full 1.80×`) with outward pop-out lift, critically-damped spring physics, launch bounce animation, drag-to-reorder pinned apps, and drag-and-drop `.exe`/`.lnk` pinning.
+- **True Cross-Process Click-Through (`SetWindowRgn`)**
+  - Tight kernel-level window region wraps only the visible glass pill(s), active magnified icon bulge, and hover caption—so browser tabs (`×`), window controls (`— ☐ ×`), and every underlying app stay 100% hoverable and clickable.
+  - Auto-hide truly hides the overlay window (`SW_HIDE`) when collapsed until the cursor hits the screen edge.
 - **Switchable Layouts**
   - **Unified Single Pill (macOS style)** — one continuous frosted glass pill containing Start/Search, Apps & Places, and System Tray/Clock.
   - **3 Floating Islands** — Left (Start + Search), Middle (Apps + Downloads + Recycle Bin), Right (System Tray + Volume/Network + Clock/Date + Settings).
-- **Native Windows 11 Composition Liquid Glass**
-  - Built directly on `Windows.UI.Composition` (`CreateHostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH`), rounded-rectangle geometric clips, directional specular sheen, subtle hardware shimmer, and Direct2D 1.1 / DirectWrite rendering.
-  - Automatically adapts to Windows 11 Light & Dark themes.
-- **Smooth macOS Magnification & Drag-to-Reorder**
-  - Raised-cosine bell magnification with critically-damped spring physics, launch bounce animation, drag-to-reorder pinned apps, and drag-and-drop `.exe`/`.lnk` pinning directly onto the dock.
-  - Click-through transparent headroom (`WM_NCHITTEST`) so pixels outside the glass pill and magnified icons pass through to windows underneath.
-- **Full System Tray, Clock & Controls**
-  - Real `Shell_TrayWnd` proxy tray host that captures live background tray app icons (Discord, Steam, OneDrive, VPNs, etc.) with working left, double, and right clicks plus an overflow menu — while forwarding every message untouched to Explorer.
-  - Live Core Audio Volume/Mute indicator (**scroll wheel** over the speaker icon adjusts system volume; middle-click mutes; left-click opens Windows Quick Settings `Win+A`).
-  - Live Network indicator, Clock & Date (click opens Windows Notification Center `Win+N`), Start (`Win`) & Search (`Win+S`) buttons, Downloads, and live empty/full Recycle Bin.
-- **Live DWM Window Hover Previews**
-  - Hardware-composited live window thumbnails (`DwmRegisterThumbnail`) when hovering running apps, with click-to-focus and close (`×`) button.
-- **Crash-Safe Windows 11 Taskbar Hiding + Watchdog Guard**
-  - Hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` without DLL injection or elevation, while reserving your chosen edge (Top, Bottom, Left, or Right) via Win32 `SHAppBarMessage`.
-  - Refuses to hide Explorer's taskbar unless the standalone watchdog binary (`macos-dock-guard.exe`) is running out-of-job and confirmed. If `macos-dock.exe` crashes or is terminated in Task Manager, the guard automatically restores Explorer's taskbar and original auto-hide setting within ~1 second.
+- **Full System Tray, Clickable Icon-Grid Overflow & Controls**
+  - Real `Shell_TrayWnd` proxy tray host capturing live background tray apps (OneDrive, Discord, Steam, VPNs, RoboForm, etc.) while forwarding every message untouched to Explorer.
+  - Clicking the tray overflow chevron (`∨`) opens a rounded Direct2D **icon grid popup** with live app tooltips: **left-click** to open, **double-click** for default action, **right-click** for the app's native context menu.
+  - Live Core Audio Volume/Mute indicator (**scroll wheel** adjusts volume, middle-click mutes, left-click opens Quick Settings `Win+A`), Network status, live Clock & Date (`Win+N`), Start (`Win`), Search (`Win+S`), Downloads, and live empty/full Recycle Bin.
+- **Live DWM Window Hover Previews & DPI-Aware Settings**
+  - Hardware-composited live window thumbnails (`DwmRegisterThumbnail`) with click-to-focus and close (`×`).
+  - Native DPI-scaled Settings window with instant live updates for edge, style, magnification, icon size, edge gap, corner radius, auto-hide, fullscreen hide, and startup.
+- **Crash-Safe Windows 11 Taskbar Replacement + Watchdog Guard**
+  - Hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` without DLL injection or elevation, reserves your active edge via Win32 `SHAppBarMessage`, and automatically switches `SearchboxTaskbarMode` while hidden so Windows 11 Search (`Win+S`) keeps its full top input field.
+  - Refuses to hide Explorer's taskbar unless `macos-dock-guard.exe` is running out-of-job and confirmed. On clean exit, panic, or Task Manager kill, the guard automatically restores Explorer's taskbar, original auto-hide flag, and original `SearchboxTaskbarMode`.
 
 ## Download & Install (Windows 11 x64)
 
-Download the latest ready-to-install release from the [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) page:
+Download the latest release from [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) (or build installers locally with `.\packaging\build-release.ps1`):
 
-- **Windows Installer (`macOS-dock-0.1.2-x64.msi`)** — Double-click to install per-user (no admin prompt needed), adds Start Menu & Desktop shortcuts, registers in **Settings → Apps**, and launches automatically.
-- **Portable ZIP (`macOS-dock-0.1.2-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd`.
+- **Windows Installer (`macOS-dock-0.1.2-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
+- **Portable ZIP (`macOS-dock-0.1.2-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
 
-> **SmartScreen note:** Because these binaries are not yet Authenticode code-signed, Windows SmartScreen may show "Windows protected your PC" on first run — click **More info → Run anyway** (or verify against `SHA256SUMS.txt`).
+> **SmartScreen note:** Because release binaries are not yet Authenticode code-signed, Windows SmartScreen may show *"Windows protected your PC"* on first run — click **More info → Run anyway** (or verify against `SHA256SUMS.txt`).
+
+## Recent Changes
+
+See [CHANGELOG.md](CHANGELOG.md) for the full history.
+
+- **v0.1.2** — Fixed cross-process click-through (`SetWindowRgn` + `SW_HIDE` when auto-hidden) so browser tabs (`×`) and window `— ☐ ×` buttons are never blocked; replaced the text tray overflow submenu with a clickable Direct2D **icon grid popup** (left-click to open, right-click for native menu); fixed DPI scaling, truncated labels, and black trackbar backgrounds in the Settings window.
+- **v0.1.1** — Fixed missing Windows 11 Search input field when Explorer's taskbar is hidden by switching `SearchboxTaskbarMode` (`≥ 2 → 1`) with crash-safe backup and restore in `macos-dock-guard.exe`.
+- **v0.1.0** — Initial Windows 11 release: 4-edge Liquid Glass dock, per-visual GPU 60 fps fisheye wave magnification, real System Tray proxy, DWM hover previews, crash-safe taskbar guard, WiX v5 `.msi` installer, and portable `.zip` packager.
 
 ## Building from Source
 
@@ -41,10 +52,13 @@ Requires Windows 11 (x64), Rust stable (`x86_64-pc-windows-msvc`), and Visual St
 
 ```powershell
 # Build both macos-dock.exe and macos-dock-guard.exe (must sit in the same directory)
-cargo build --release
+cargo build --release --workspace
 
 # Run the dock
 .\target\release\macos-dock.exe
+
+# Optional: build MSI installer & portable ZIP into dist\ (requires WiX Toolset v5 + WixToolset.UI.wixext)
+.\packaging\build-release.ps1 -Version 0.1.2
 ```
 
 ### Useful Command-Line Flags
@@ -65,12 +79,13 @@ cargo build --release
 
 ## Workspace Structure
 
-| Crate | Purpose |
+| Crate / Folder | Purpose |
 | --- | --- |
 | `crates/dock-core` | Pure TOML config, 4-edge geometry transforms, raised-cosine magnification & spring physics, app roster merge/reorder model, crash state schema, and `Shell_NotifyIcon` wire protocol parser |
 | `crates/dock-guard` | Zero-CPU standalone crash-recovery watchdog binary (`macos-dock-guard.exe`) |
 | `crates/dock-win` | Windows 11 Win32 layer: crash-safe taskbar hider, 4-edge AppBar, taskbar pin importer, live window tracker, high-DPI icon extractor, `Shell_TrayWnd` proxy tray host, Core Audio/network/theme info, and DWM hover previews |
-| `crates/macos-dock` | Main application (`macos-dock.exe`): WinRT Composition Liquid Glass + Direct2D renderer, interactive dock controller, native context menus, and live Settings UI |
+| `crates/macos-dock` | Main application (`macos-dock.exe`): WinRT Composition Liquid Glass per-visual GPU renderer, interactive dock controller, Direct2D tray overflow icon grid, native context menus, and live DPI-aware Settings UI |
+| `packaging/` | WiX v5 `.msi` installer definition, multi-size `.ico` generator, portable install/uninstall `.cmd` scripts, and `build-release.ps1` |
 
 ## License
 
