@@ -6,15 +6,18 @@ use std::process::Command;
 
 use dock_core::model::{LaunchTarget, Place};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A,
     VK_LWIN, VK_N, VK_S,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
-    PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, ShowWindow,
-    SwitchToThisWindow, WM_CLOSE,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow,
+    GetLastActivePopup, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsIconic, IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
+    SwitchToThisWindow, WM_CLOSE, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 
@@ -83,32 +86,92 @@ pub fn launch(target: &LaunchTarget) {
     }
 }
 
-/// Focuses and restores a running top-level window cleanly, including minimized elevated
-/// windows (such as Task Manager) where `ShowWindow(SW_RESTORE)` is blocked by UIPI.
+/// Focuses and raises a running top-level window above any overlapping windows,
+/// working reliably from a `WS_EX_NOACTIVATE` dock across both normal and elevated apps.
 pub fn focus_window(hwnd_val: isize) {
     if hwnd_val == 0 {
         return;
     }
-    let hwnd = HWND(hwnd_val as *mut c_void);
+    let root = HWND(hwnd_val as *mut c_void);
     unsafe {
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid != 0 {
-            let _ = AllowSetForegroundWindow(pid);
-        }
-        let was_iconic = IsIconic(hwnd).as_bool();
-        if was_iconic {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
-        } else {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-        }
-        let _ = SetForegroundWindow(hwnd);
+        let target = {
+            let pop = GetLastActivePopup(root);
+            if !pop.0.is_null() && IsWindowVisible(pop).as_bool() {
+                pop
+            } else {
+                root
+            }
+        };
 
-        // Fallback for elevated/admin windows (e.g. Task Manager) or foreground-lock cases:
-        // Windows UIPI blocks `ShowWindow(SW_RESTORE)` from medium integrity, whereas
-        // `SwitchToThisWindow(hwnd, true)` restores and brings the window to the front cleanly.
-        if IsIconic(hwnd).as_bool() || GetForegroundWindow() != hwnd {
-            SwitchToThisWindow(hwnd, true);
+        let was_iconic = IsIconic(root).as_bool();
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let mut target_pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(target, Some(&mut target_pid));
+        let fg_tid = if !fg.0.is_null() {
+            GetWindowThreadProcessId(fg, None)
+        } else {
+            0
+        };
+
+        // Temporarily share input queue with the current foreground thread (and target thread)
+        // so Windows allows our non-activating dock to transfer focus above overlapping windows.
+        let attached_fg = fg_tid != 0
+            && fg_tid != cur_tid
+            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+
+        if was_iconic {
+            let _ = ShowWindow(root, SW_RESTORE);
+        } else {
+            let _ = ShowWindow(target, SW_SHOW);
+        }
+        let _ = BringWindowToTop(target);
+        let _ = SetForegroundWindow(target);
+
+        if attached_target {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+        if attached_fg {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+
+        // Fallback for minimized elevated windows (Task Manager) or when foreground is elevated
+        // so AttachThreadInput could not attach across UIPI.
+        if IsIconic(root).as_bool() || GetForegroundWindow() != target {
+            SwitchToThisWindow(target, true);
+        }
+        if !IsIconic(root).as_bool() && GetForegroundWindow() != target {
+            let ex = GetWindowLongPtrW(target, GWL_EXSTYLE) as u32;
+            if ex & WS_EX_TOPMOST.0 == 0 {
+                let _ = SetWindowPos(
+                    target,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+                let _ = SetWindowPos(
+                    target,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            let _ = SetForegroundWindow(target);
         }
     }
 }

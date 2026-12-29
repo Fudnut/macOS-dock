@@ -161,6 +161,15 @@ impl PinnedEntry {
         {
             return true;
         }
+        // Windows 11's pinned File Explorer shortcut carries AUMID "Microsoft.Windows.Explorer"
+        // without an `exe` field, while running File Explorer folder windows report `explorer.exe`.
+        if let Some(pa) = &self.aumid
+            && pa.eq_ignore_ascii_case("Microsoft.Windows.Explorer")
+            && let Some(we) = &win.exe
+            && exe_stem(we) == "explorer"
+        {
+            return true;
+        }
         if let (Some(pe), Some(we)) = (&self.exe, &win.exe) {
             if norm_exe(pe) == norm_exe(we) {
                 return true;

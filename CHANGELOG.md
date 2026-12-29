@@ -2,6 +2,12 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.5] - 2026-12-30
+
+### Fixed
+- **Focusing Open Windows Behind Overlapping Apps (`crates/dock-win/src/actions.rs`):** Upgraded `focus_window()` to temporarily share the foreground input queue via `AttachThreadInput` + `BringWindowToTop` + `SetForegroundWindow` (respecting `GetLastActivePopup`), with `SwitchToThisWindow` and Z-order fallback when the foreground app is elevated—so clicking any dock icon reliably raises and focuses open windows sitting behind other windows.
+- **File Explorer Pin Matching (`crates/dock-core/src/model.rs`):** Matched Windows 11's pinned File Explorer (`Microsoft.Windows.Explorer`) to running `explorer.exe` folder windows, preventing duplicate unpinned folder icons and allowing the pinned File Explorer icon to focus/cycle open folders.
+
 ## [0.1.4] - 2026-12-30
 
 ### Fixed
