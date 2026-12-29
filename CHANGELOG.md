@@ -2,6 +2,16 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.6] - 2026-12-30
+
+### Security and reliability
+- Validated tray messages and refreshed the tray connection when Explorer restarts.
+- Kept the Windows taskbar visible when the recovery guard cannot run independently.
+- Preserved unreadable or invalid settings and improved matching for pinned apps with similar names.
+- Resolved Windows tools by their system paths and fixed repeated COM initialization.
+- Hardened portable installation and removal, protected unrelated files and limited startup cleanup to the installed copy.
+- Replaced the clock dependency with the Windows local time API.
+
 ## [0.1.5] - 2026-12-30
 
 ### Fixed
