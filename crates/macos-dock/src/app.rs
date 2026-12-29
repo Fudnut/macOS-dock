@@ -3,7 +3,9 @@
 
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use dock_core::config::{DockConfig, DockStyle};
@@ -24,7 +26,7 @@ use dock_win::actions::{
     trigger_start_menu,
 };
 use dock_win::appbar::{AppBarBand, WM_APPBAR_NOTIFY};
-use dock_win::icons::{IconBitmap, IconCache, place_icon_source};
+use dock_win::icons::{IconBitmap, IconCache, is_recycle_bin_full, place_icon_source_with_bin};
 use dock_win::monitors::{MonitorInfo, cursor_pos, primary_monitor};
 use dock_win::pins::{import_windows_taskbar_pins, pinned_entry_from_file};
 use dock_win::preview::HoverPreview;
@@ -67,6 +69,7 @@ use crate::settings_ui::{
 };
 
 const WM_TRAY_UPDATED: u32 = WM_USER + 0x77;
+const WM_BIN_UPDATED: u32 = WM_USER + 0x78;
 const MA_NOACTIVATE: isize = 3;
 
 const TIMER_ANIM: usize = 1;
@@ -157,6 +160,47 @@ pub struct DockApp {
     menu_open: bool,
     tracking_mouse: bool,
     applied_start_with_windows: Option<bool>,
+    recycle_bin_full: bool,
+    bin_poller_full: Arc<AtomicBool>,
+    bin_poller_stop: Arc<(Mutex<bool>, Condvar)>,
+}
+
+fn spawn_recycle_bin_poller(
+    notify_hwnd: isize,
+    full_flag: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("macos-dock-bin-poller".into())
+        .spawn(move || {
+            let mut last = false;
+            loop {
+                let now_full = is_recycle_bin_full();
+                full_flag.store(now_full, Ordering::Relaxed);
+                if now_full != last {
+                    last = now_full;
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
+                            Some(HWND(notify_hwnd as *mut std::ffi::c_void)),
+                            WM_BIN_UPDATED,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
+                let (lock, cvar) = &*stop;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+                let (guard, _) = cvar
+                    .wait_timeout(guard, Duration::from_secs(10))
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    break;
+                }
+            }
+        });
 }
 
 thread_local! {
@@ -261,7 +305,16 @@ impl DockApp {
             menu_open: false,
             tracking_mouse: false,
             applied_start_with_windows: None,
+            recycle_bin_full: false,
+            bin_poller_full: Arc::new(AtomicBool::new(false)),
+            bin_poller_stop: Arc::new((Mutex::new(false), Condvar::new())),
         };
+
+        spawn_recycle_bin_poller(
+            hwnd.0 as isize,
+            app.bin_poller_full.clone(),
+            app.bin_poller_stop.clone(),
+        );
 
         app.refresh_windows();
         app.tray_icons = app.tray_host.snapshot();
@@ -275,6 +328,18 @@ impl DockApp {
             let _ = SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
             let _ = SetTimer(Some(hwnd), TIMER_EDGE_SENSOR, 60, None);
         }
+
+        log::info!(
+            "Dock loop starting: win_rect={:?} mid_pill=({:.0},{:.0},{:.0}x{:.0}) slots={} mag={:?} fs={}",
+            app.surface.window_rect,
+            app.surface.middle_pill.x,
+            app.surface.middle_pill.y,
+            app.surface.middle_pill.w,
+            app.surface.middle_pill.h,
+            app.slots.len(),
+            app.config.magnification,
+            app.fullscreen_active,
+        );
 
         APP_CELL.with(|cell| {
             *cell.borrow_mut() = Some(app);
@@ -299,6 +364,13 @@ impl DockApp {
     }
 
     fn shutdown(&mut self) {
+        {
+            let (lock, cvar) = &*self.bin_poller_stop;
+            if let Ok(mut stop) = lock.lock() {
+                *stop = true;
+                cvar.notify_all();
+            }
+        }
         if let Some(ref mut p) = self.preview {
             p.hide();
         }
@@ -351,22 +423,27 @@ impl DockApp {
         dock_core::geometry::px(pill_l, s) + gap_px * 2
     }
 
-    fn refresh_windows(&mut self) {
+    fn refresh_windows(&mut self) -> bool {
         let wins = list_running_windows();
-        self.foreground_hwnd = foreground_app_hwnd();
-        self.items = merge_items(
+        let next_fg = foreground_app_hwnd();
+        let next_items = merge_items(
             &self.config.pinned_apps,
             &wins,
-            self.foreground_hwnd,
+            next_fg,
             self.config.show_places,
         );
+        let items_changed = next_fg != self.foreground_hwnd || next_items != self.items;
+        self.foreground_hwnd = next_fg;
+        self.items = next_items;
+
         // Update fullscreen status
         let fs = if self.config.hide_on_fullscreen {
             is_fullscreen_on_monitor(self.monitor.rect)
         } else {
             false
         };
-        if fs != self.fullscreen_active {
+        let fs_changed = fs != self.fullscreen_active;
+        if fs_changed {
             self.fullscreen_active = fs;
             if fs {
                 if let Some(ref mut p) = self.preview {
@@ -392,6 +469,7 @@ impl DockApp {
                 }
             }
         }
+        items_changed || fs_changed
     }
 
     fn section_lengths_logical(&self, middle_len_logical: f32) -> (f32, f32, f32) {
@@ -757,7 +835,7 @@ impl DockApp {
             .iter()
             .map(|item| match item {
                 DockItem::App(a) => (a.icon.clone(), a.fallback_icon.clone()),
-                DockItem::Place(p) => (place_icon_source(*p), None),
+                DockItem::Place(p) => (place_icon_source_with_bin(*p, self.recycle_bin_full), None),
                 DockItem::Separator => (IconSource::Window(0), None),
             })
             .collect();
@@ -766,6 +844,7 @@ impl DockApp {
                 let _ = self.icons.get_or_load(primary, fallback.as_ref());
             }
         }
+        let item_key_list: Vec<IconSource> = icon_keys.iter().map(|(p, _)| p.clone()).collect();
         let item_bitmaps: Vec<Option<&IconBitmap>> = icon_keys
             .iter()
             .enumerate()
@@ -851,18 +930,23 @@ impl DockApp {
             left_pill: self.surface.left_pill,
             middle_pill: self.surface.middle_pill,
             right_pill: self.surface.right_pill,
+            left_box,
+            right_box,
             start_btn: self.start_btn,
             search_btn: self.search_btn,
             slots: &self.slots,
             items: &self.items,
+            item_keys: &item_key_list,
             item_bitmaps: &item_bitmaps,
             dragging_slot,
+            tray_gen: self.tray_host.generation(),
             tray_icons: &tray_draw,
             tray_overflow_btn: self.tray_overflow_btn,
             volume_btn: self.volume_btn,
             network_btn: self.network_btn,
             clock_rect: self.clock_rect,
             settings_btn: self.settings_btn,
+            show_tray_clock: self.config.show_tray_and_clock,
             status: &self.status,
             hovered: self.hovered,
             hover_caption: hover_caption_owned.as_ref().map(|(t, r)| (t.as_str(), *r)),
@@ -1863,6 +1947,20 @@ unsafe extern "system" fn dock_wndproc(
             });
             LRESULT(0)
         }
+        WM_BIN_UPDATED => {
+            APP_CELL.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut()
+                    && let Some(app) = guard.as_mut()
+                {
+                    let bin_full = app.bin_poller_full.load(Ordering::Relaxed);
+                    if bin_full != app.recycle_bin_full {
+                        app.recycle_bin_full = bin_full;
+                        app.relayout_and_render(false);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
         WM_SETTINGS_CHANGED => {
             if let Some(updated) = take_updated_config() {
                 APP_CELL.with(|cell| {
@@ -1892,6 +1990,7 @@ unsafe extern "system" fn dock_wndproc(
                     app.config.pins_imported = true;
                     let _ = app.config.save();
                     app.icons.clear();
+                    app.renderer.clear_icon_brushes();
                     app.refresh_windows();
                     app.relayout_and_render(false);
                 }
@@ -1913,14 +2012,18 @@ unsafe extern "system" fn dock_wndproc(
                         TIMER_ANIM => app.on_anim_tick(),
                         TIMER_EDGE_SENSOR => app.on_edge_sensor_tick(),
                         TIMER_REFRESH => {
-                            app.refresh_windows();
+                            let changed = app.refresh_windows();
                             app.taskbar.re_enforce();
-                            app.relayout_and_render(false);
+                            if changed {
+                                app.relayout_and_render(false);
+                            }
                         }
                         TIMER_STATUS => {
                             let next = read_system_status(app.config.clock_24h);
-                            if next != app.status {
+                            let bin_full = app.bin_poller_full.load(Ordering::Relaxed);
+                            if next != app.status || bin_full != app.recycle_bin_full {
                                 app.status = next;
+                                app.recycle_bin_full = bin_full;
                                 app.relayout_and_render(false);
                             }
                         }

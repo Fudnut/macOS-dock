@@ -272,8 +272,8 @@ pub fn extract_icon(source: &IconSource, size_px: u32) -> Option<IconBitmap> {
     }
 }
 
-/// Resolves the best `IconSource` for a dock `Place` (including live full/empty Recycle Bin icon).
-pub fn place_icon_source(place: Place) -> IconSource {
+/// Resolves the best `IconSource` for a dock `Place` given cached Recycle Bin fullness.
+pub fn place_icon_source_with_bin(place: Place, recycle_bin_full: bool) -> IconSource {
     match place {
         Place::Downloads => {
             if let Some(p) = dirs_downloads() {
@@ -283,7 +283,6 @@ pub fn place_icon_source(place: Place) -> IconSource {
             }
         }
         Place::RecycleBin => {
-            let full = is_recycle_bin_full();
             // Shell imageres.dll icons: -55 = empty bin, -54 = full bin on Windows 11.
             let sys = std::env::var_os("SystemRoot")
                 .map(std::path::PathBuf::from)
@@ -293,13 +292,19 @@ pub fn place_icon_source(place: Place) -> IconSource {
             if sys.exists() {
                 IconSource::Resource {
                     file: sys,
-                    index: if full { -54 } else { -55 },
+                    index: if recycle_bin_full { -54 } else { -55 },
                 }
             } else {
                 IconSource::Shell("shell:RecycleBinFolder".into())
             }
         }
     }
+}
+
+/// Resolves the best `IconSource` for a dock `Place` (queries Recycle Bin live).
+pub fn place_icon_source(place: Place) -> IconSource {
+    let full = matches!(place, Place::RecycleBin) && is_recycle_bin_full();
+    place_icon_source_with_bin(place, full)
 }
 
 pub fn dirs_downloads() -> Option<std::path::PathBuf> {

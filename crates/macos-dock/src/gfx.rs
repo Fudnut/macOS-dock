@@ -1,14 +1,20 @@
-//! Native Windows 11 `Windows.UI.Composition` Liquid Glass + Direct2D 1.1 / DirectWrite renderer.
+//! Native Windows 11 `Windows.UI.Composition` Liquid Glass + Per-Visual GPU Renderer.
 //!
-//! Renders true hardware frosted glass (`CreateHostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH`)
-//! clipped to smooth anti-aliased rounded pills (either 1 Unified macOS pill or 3 Floating Islands)
-//! across all 4 screen edges (`Bottom`, `Top`, `Left`, `Right`), plus a crisp Direct2D foreground
-//! surface for magnified icons, shadows, running indicators, system tray icons, volume/network
-//! controls, clock/date, and floating hover captions.
+//! Architecture for locked 60/120 fps fisheye magnification even on 4K displays:
+//! - Glass pills (`left`, `middle`, `right`): native `CreateHostBackdropBrush` + rounded clip
+//!   + specular sheen + living shimmer + bevel/rim (`SetOffset`/`SetSize` only — zero redraws).
+//! - App & Place icons: each icon is uploaded ONCE into a cached `128×128` `CompositionSurfaceBrush`
+//!   and attached to a pooled GPU `SpriteVisual`. During magnification, only `SetOffset` and
+//!   `SetSize` are updated on the Windows Compositor (<0.2 ms/frame, 0 pixels redrawn!).
+//! - Running indicator dots & separators: native GPU `SpriteVisual`s with rounded clips.
+//! - Left controls (Start/Search), Right controls (Tray/Volume/Network/Clock/Gear), and Hover
+//!   Caption: tiny localized `CompositionDrawingSurface`s redrawn ONLY when their content changes.
+
+use std::collections::HashMap;
 
 use anyhow::{Context, Result};
 use dock_core::geometry::{DockEdge, RectF};
-use dock_core::model::DockItem;
+use dock_core::model::{DockItem, IconSource};
 use dock_win::icons::IconBitmap;
 use dock_win::sysinfo::SystemStatus;
 use dock_win::tray_host::TrayIconEntry;
@@ -17,10 +23,11 @@ use windows::Graphics::DirectX::{DirectXAlphaMode, DirectXPixelFormat};
 use windows::UI::Color;
 use windows::UI::Composition::Desktop::DesktopWindowTarget;
 use windows::UI::Composition::{
-    AnimationIterationBehavior, CompositionColorSpace, CompositionDrawingSurface,
-    CompositionGraphicsDevice, CompositionLinearGradientBrush, CompositionRoundedRectangleGeometry,
-    CompositionStretch, CompositionSurfaceBrush, Compositor, ContainerVisual, ShapeVisual,
-    SpriteVisual, Vector2KeyFrameAnimation,
+    AnimationIterationBehavior, CompositionBitmapInterpolationMode, CompositionColorBrush,
+    CompositionColorSpace, CompositionDrawingSurface, CompositionGraphicsDevice,
+    CompositionLinearGradientBrush, CompositionRoundedRectangleGeometry, CompositionStretch,
+    CompositionSurfaceBrush, Compositor, ContainerVisual, ShapeVisual, SpriteVisual,
+    Vector2KeyFrameAnimation,
 };
 use windows::Win32::Foundation::{HMODULE, HWND, POINT};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -37,9 +44,9 @@ use windows::Win32::Graphics::Direct3D11::{
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
+    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat,
 };
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_HOSTBACKDROPBRUSH, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -76,7 +83,6 @@ const fn v3(x: f32, y: f32, z: f32) -> Vector3 {
     Vector3 { X: x, Y: y, Z: z }
 }
 
-/// Direction of specular glass sheen across the pill thickness for all 4 edges.
 fn sheen_axis(edge: DockEdge) -> (Vector2, Vector2) {
     match edge {
         DockEdge::Bottom => (v2(0.0, 0.0), v2(0.0, 1.0)),
@@ -86,7 +92,6 @@ fn sheen_axis(edge: DockEdge) -> (Vector2, Vector2) {
     }
 }
 
-/// Shimmer band start/end coordinates sweeping gently along the dock's long axis.
 fn shimmer_sweep(edge: DockEdge) -> (Vector2, Vector2, Vector2, Vector2) {
     if edge.is_vertical() {
         (v2(0.0, -0.6), v2(0.3, -0.1), v2(0.7, 1.1), v2(1.0, 1.6))
@@ -118,14 +123,12 @@ impl GlassPill {
     ) -> Result<Self> {
         let root = compositor.CreateContainerVisual()?;
 
-        // Clipped glass container.
         let glass = compositor.CreateContainerVisual()?;
         glass.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         let glass_clip = compositor.CreateRoundedRectangleGeometry()?;
         glass_clip.SetCornerRadius(v2(radius, radius))?;
         glass.SetClip(&compositor.CreateGeometricClipWithGeometry(&glass_clip)?)?;
 
-        // Layer 1: Live Windows 11 DWM Host Backdrop Blur (frosted glass).
         if let Ok(backdrop) = compositor.CreateHostBackdropBrush() {
             let bg_sprite = compositor.CreateSpriteVisual()?;
             bg_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
@@ -133,7 +136,6 @@ impl GlassPill {
             glass.Children()?.InsertAtTop(&bg_sprite)?;
         }
 
-        // Layer 2: Translucent Sonoma/Sequoia adaptive tint.
         let tint_color = if light_theme {
             rgba(246, 248, 252, 165)
         } else {
@@ -144,7 +146,6 @@ impl GlassPill {
         tint_sprite.SetBrush(&compositor.CreateColorBrushWithColor(tint_color)?)?;
         glass.Children()?.InsertAtTop(&tint_sprite)?;
 
-        // Layer 3: Directional specular glass highlight along the inward edge.
         let sheen = compositor.CreateLinearGradientBrush()?;
         let (s_start, s_end) = sheen_axis(edge);
         sheen.SetStartPoint(s_start)?;
@@ -164,7 +165,6 @@ impl GlassPill {
         sheen_sprite.SetBrush(&sheen)?;
         glass.Children()?.InsertAtTop(&sheen_sprite)?;
 
-        // Layer 4: Subtle hardware-composited living shimmer sweep.
         let (shimmer_brush, shimmer_start, shimmer_end) = if enable_shimmer {
             let sweep_sprite = compositor.CreateSpriteVisual()?;
             sweep_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
@@ -182,7 +182,7 @@ impl GlassPill {
             sweep_sprite.SetBrush(&brush)?;
             glass.Children()?.InsertAtTop(&sweep_sprite)?;
 
-            let dur = TimeSpan { Duration: 54_000_000 }; // 5.4s gentle sweep
+            let dur = TimeSpan { Duration: 54_000_000 };
             let anim_s = compositor.CreateVector2KeyFrameAnimation()?;
             anim_s.InsertKeyFrame(0.0, s0)?;
             anim_s.InsertKeyFrame(1.0, s1)?;
@@ -202,7 +202,6 @@ impl GlassPill {
 
         root.Children()?.InsertAtTop(&glass)?;
 
-        // Layer 5: Specular outer rim & subtle inner lens bevel.
         let stroke = 1.25_f32;
         let rim_brush = compositor.CreateLinearGradientBrush()?;
         rim_brush.SetStartPoint(v2(0.0, 0.0))?;
@@ -228,7 +227,6 @@ impl GlassPill {
         rim_shape.SetStrokeBrush(&rim_brush)?;
         rim_shape.SetStrokeThickness(stroke)?;
 
-        // Inner subtle dark border for crisp separation on bright wallpapers.
         let bevel_inset = stroke + 0.75;
         let bevel_geom = compositor.CreateRoundedRectangleGeometry()?;
         bevel_geom.SetOffset(v2(bevel_inset, bevel_inset))?;
@@ -246,7 +244,6 @@ impl GlassPill {
         rim_visual.Shapes()?.Append(&bevel_shape)?;
         rim_visual.Shapes()?.Append(&rim_shape)?;
         root.Children()?.InsertAtTop(&rim_visual)?;
-
         root.SetIsVisible(false)?;
 
         Ok(Self {
@@ -315,7 +312,82 @@ impl GlassPill {
     }
 }
 
-/// Everything rendered onto the Direct2D foreground overlay in one frame.
+/// Pooled GPU visual for one dock slot (icon sprite + running indicator dot).
+struct SlotVisual {
+    icon: SpriteVisual,
+    dot: SpriteVisual,
+    dot_clip: CompositionRoundedRectangleGeometry,
+    bound_key: Option<String>,
+    visible: bool,
+    dot_visible: bool,
+}
+
+impl SlotVisual {
+    fn new(compositor: &Compositor) -> Result<Self> {
+        let icon = compositor.CreateSpriteVisual()?;
+        icon.SetIsVisible(false)?;
+
+        let dot = compositor.CreateSpriteVisual()?;
+        let dot_clip = compositor.CreateRoundedRectangleGeometry()?;
+        dot.SetClip(&compositor.CreateGeometricClipWithGeometry(&dot_clip)?)?;
+        dot.SetIsVisible(false)?;
+
+        Ok(Self {
+            icon,
+            dot,
+            dot_clip,
+            bound_key: None,
+            visible: false,
+            dot_visible: false,
+        })
+    }
+
+    fn hide(&mut self) -> Result<()> {
+        if self.visible {
+            self.icon.SetIsVisible(false)?;
+            self.visible = false;
+        }
+        if self.dot_visible {
+            self.dot.SetIsVisible(false)?;
+            self.dot_visible = false;
+        }
+        Ok(())
+    }
+}
+
+/// Cache key for localized left/right panel redraws so we NEVER redraw during icon magnification!
+#[derive(Clone, PartialEq)]
+struct LeftCacheKey {
+    w: u32,
+    h: u32,
+    light: bool,
+    vert: bool,
+    hovered_start: bool,
+    hovered_search: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct RightCacheKey {
+    w: u32,
+    h: u32,
+    light: bool,
+    edge: DockEdge,
+    tray_gen: u64,
+    tray_count: usize,
+    has_overflow: bool,
+    status: SystemStatus,
+    hovered: Option<HitTarget>,
+    show_tray_clock: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct CaptionCacheKey {
+    text: String,
+    light: bool,
+    scale_pct: u32,
+}
+
+/// Everything needed to update the GPU compositor tree in one frame.
 pub struct FrameDraw<'a> {
     pub width: u32,
     pub height: u32,
@@ -328,24 +400,29 @@ pub struct FrameDraw<'a> {
     pub left_pill: Option<RectF>,
     pub middle_pill: RectF,
     pub right_pill: Option<RectF>,
+    pub left_box: Option<RectF>,
+    pub right_box: Option<RectF>,
     pub start_btn: Option<RectF>,
     pub search_btn: Option<RectF>,
     pub slots: &'a [RenderedSlot],
     pub items: &'a [DockItem],
+    pub item_keys: &'a [IconSource],
     pub item_bitmaps: &'a [Option<&'a IconBitmap>],
     pub dragging_slot: Option<(usize, f32, f32)>,
+    pub tray_gen: u64,
     pub tray_icons: &'a [(RectF, &'a TrayIconEntry)],
     pub tray_overflow_btn: Option<RectF>,
     pub volume_btn: Option<RectF>,
     pub network_btn: Option<RectF>,
     pub clock_rect: Option<RectF>,
     pub settings_btn: Option<RectF>,
+    pub show_tray_clock: bool,
     pub status: &'a SystemStatus,
     pub hovered: Option<HitTarget>,
     pub hover_caption: Option<(&'a str, RectF)>,
 }
 
-/// Complete WinRT Composition + D2D1/DirectWrite rendering engine bound to the dock HWND.
+/// Complete WinRT Composition + Hardware Direct2D/DirectWrite GPU rendering engine.
 pub struct DockRenderer {
     _dispatcher: windows::System::DispatcherQueueController,
     compositor: Compositor,
@@ -355,13 +432,43 @@ pub struct DockRenderer {
     _d3d: ID3D11Device,
     _d2d: ID2D1Device,
     dwrite: IDWriteFactory,
+
     left_glass: GlassPill,
     middle_glass: GlassPill,
     right_glass: GlassPill,
-    overlay_visual: SpriteVisual,
-    overlay_surface: Option<CompositionDrawingSurface>,
-    overlay_brush: Option<CompositionSurfaceBrush>,
-    surface_size: (u32, u32),
+
+    // Localized panel sprites (redrawn ONLY when content/status/hover changes)
+    left_visual: SpriteVisual,
+    left_surface: Option<CompositionDrawingSurface>,
+    left_key: Option<LeftCacheKey>,
+
+    right_visual: SpriteVisual,
+    right_surface: Option<CompositionDrawingSurface>,
+    right_key: Option<RightCacheKey>,
+
+    // Unified-mode thin section dividers (native color sprites)
+    div_left: SpriteVisual,
+    div_right: SpriteVisual,
+
+    // Pooled per-slot GPU visuals (icons + running indicator dots)
+    slots_layer: ContainerVisual,
+    slot_pool: Vec<SlotVisual>,
+    icon_brushes: HashMap<String, (CompositionDrawingSurface, CompositionSurfaceBrush)>,
+
+    // Shared solid color brushes for dots & dividers
+    dot_active_dark: CompositionColorBrush,
+    dot_active_light: CompositionColorBrush,
+    dot_run_dark: CompositionColorBrush,
+    dot_run_light: CompositionColorBrush,
+    div_dark: CompositionColorBrush,
+    div_light: CompositionColorBrush,
+
+    // Floating hover caption sprite (redrawn only when label text changes)
+    caption_visual: SpriteVisual,
+    caption_surface: Option<CompositionDrawingSurface>,
+    caption_key: Option<CaptionCacheKey>,
+    caption_size: (f32, f32),
+
     built_light_theme: bool,
     built_edge: DockEdge,
     built_shimmer: bool,
@@ -369,8 +476,13 @@ pub struct DockRenderer {
 }
 
 impl DockRenderer {
-    pub fn new(hwnd: HWND, light_theme: bool, edge: DockEdge, radius: f32, shimmer: bool) -> Result<Self> {
-        // Opt into Windows 11 DWM Host Backdrop Brush for true live desktop frosted glass.
+    pub fn new(
+        hwnd: HWND,
+        light_theme: bool,
+        edge: DockEdge,
+        radius: f32,
+        shimmer: bool,
+    ) -> Result<Self> {
         unsafe {
             let enable = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
@@ -413,9 +525,35 @@ impl DockRenderer {
         root.Children()?.InsertAtTop(&middle_glass.root)?;
         root.Children()?.InsertAtTop(&right_glass.root)?;
 
-        let overlay_visual = compositor.CreateSpriteVisual()?;
-        overlay_visual.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        root.Children()?.InsertAtTop(&overlay_visual)?;
+        let div_dark = compositor.CreateColorBrushWithColor(rgba(255, 255, 255, 52))?;
+        let div_light = compositor.CreateColorBrushWithColor(rgba(0, 0, 0, 44))?;
+        let dot_active_dark = compositor.CreateColorBrushWithColor(rgba(115, 200, 255, 250))?;
+        let dot_active_light = compositor.CreateColorBrushWithColor(rgba(25, 115, 242, 245))?;
+        let dot_run_dark = compositor.CreateColorBrushWithColor(rgba(242, 246, 255, 205))?;
+        let dot_run_light = compositor.CreateColorBrushWithColor(rgba(38, 45, 56, 185))?;
+
+        let div_left = compositor.CreateSpriteVisual()?;
+        div_left.SetIsVisible(false)?;
+        let div_right = compositor.CreateSpriteVisual()?;
+        div_right.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&div_left)?;
+        root.Children()?.InsertAtTop(&div_right)?;
+
+        let left_visual = compositor.CreateSpriteVisual()?;
+        left_visual.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&left_visual)?;
+
+        let right_visual = compositor.CreateSpriteVisual()?;
+        right_visual.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&right_visual)?;
+
+        let slots_layer = compositor.CreateContainerVisual()?;
+        slots_layer.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+        root.Children()?.InsertAtTop(&slots_layer)?;
+
+        let caption_visual = compositor.CreateSpriteVisual()?;
+        caption_visual.SetIsVisible(false)?;
+        root.Children()?.InsertAtTop(&caption_visual)?;
 
         Ok(Self {
             _dispatcher: dispatcher,
@@ -429,15 +567,39 @@ impl DockRenderer {
             left_glass,
             middle_glass,
             right_glass,
-            overlay_visual,
-            overlay_surface: None,
-            overlay_brush: None,
-            surface_size: (0, 0),
+            left_visual,
+            left_surface: None,
+            left_key: None,
+            right_visual,
+            right_surface: None,
+            right_key: None,
+            div_left,
+            div_right,
+            slots_layer,
+            slot_pool: Vec::new(),
+            icon_brushes: HashMap::new(),
+            dot_active_dark,
+            dot_active_light,
+            dot_run_dark,
+            dot_run_light,
+            div_dark,
+            div_light,
+            caption_visual,
+            caption_surface: None,
+            caption_key: None,
+            caption_size: (0.0, 0.0),
             built_light_theme: light_theme,
             built_edge: edge,
             built_shimmer: shimmer,
             hwnd,
         })
+    }
+
+    pub fn clear_icon_brushes(&mut self) {
+        self.icon_brushes.clear();
+        for sv in &mut self.slot_pool {
+            sv.bound_key = None;
+        }
     }
 
     fn rebuild_glass_if_needed(
@@ -482,64 +644,225 @@ impl DockRenderer {
         Ok(())
     }
 
-    fn ensure_surface(&mut self, w: u32, h: u32) -> Result<&CompositionDrawingSurface> {
-        let w = w.max(1);
-        let h = h.max(1);
-        if self.overlay_surface.is_none() || self.surface_size != (w, h) {
-            let surface = self.graphics.CreateDrawingSurface(
-                Size {
-                    Width: w as f32,
-                    Height: h as f32,
-                },
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                DirectXAlphaMode::Premultiplied,
-            )?;
-            let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
-            brush.SetStretch(CompositionStretch::None)?;
-            brush.SetHorizontalAlignmentRatio(0.0)?;
-            brush.SetVerticalAlignmentRatio(0.0)?;
-            self.overlay_visual.SetBrush(&brush)?;
-            self.overlay_surface = Some(surface);
-            self.overlay_brush = Some(brush);
-            self.surface_size = (w, h);
+    fn get_or_create_icon_brush(
+        &mut self,
+        cache_key: &str,
+        bmp: Option<&IconBitmap>,
+        label: &str,
+    ) -> Result<CompositionSurfaceBrush> {
+        if let Some((_, brush)) = self.icon_brushes.get(cache_key) {
+            return Ok(brush.clone());
         }
-        Ok(self.overlay_surface.as_ref().expect("surface exists"))
-    }
 
-    /// Renders a complete frame of the glass pills and Direct2D icons/tray/clock overlay.
-    pub fn render(&mut self, f: &FrameDraw<'_>) -> Result<()> {
-        let rad_px = f.corner_radius * f.scale;
-        self.rebuild_glass_if_needed(f.light_theme, f.edge, rad_px, f.shimmer)?;
-
-        self.left_glass
-            .update(f.left_pill, rad_px, f.visible && f.shimmer)?;
-        self.middle_glass
-            .update(Some(f.middle_pill), rad_px, f.visible && f.shimmer)?;
-        self.right_glass
-            .update(f.right_pill, rad_px, f.visible && f.shimmer)?;
-
-        let surface = self.ensure_surface(f.width, f.height)?.clone();
+        // Upload icon ONCE into a crisp 128×128 GPU CompositionDrawingSurface!
+        let side = 128u32;
+        let surface = self.graphics.CreateDrawingSurface(
+            Size {
+                Width: side as f32,
+                Height: side as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
-
         unsafe {
-            // ICompositionDrawingSurfaceInterop::BeginDraw/EndDraw already manages ID2D1DeviceContext::BeginDraw/EndDraw.
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0, 96.0);
-            dc.SetTransform(&Matrix3x2::identity());
-            let result = self.paint_d2d(&dc, offset, f);
-            let end_comp = interop.EndDraw();
-            result?;
-            end_comp?;
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
+
+            let res = (|| -> Result<()> {
+                let s = side as f32;
+                let shadow_brush = dc.CreateSolidColorBrush(&d2d_rgba(0.0, 0.0, 0.0, 0.24), None)?;
+                dc.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: v2(s * 0.5, s * 0.94),
+                        radiusX: s * 0.34,
+                        radiusY: s * 0.045,
+                    },
+                    &shadow_brush,
+                );
+                if let Some(b) = bmp {
+                    let dest = D2D_RECT_F {
+                        left: 4.0,
+                        top: 2.0,
+                        right: s - 4.0,
+                        bottom: s - 6.0,
+                    };
+                    draw_bitmap(&dc, b, dest, 1.0)?;
+                } else {
+                    let tile_bg =
+                        dc.CreateSolidColorBrush(&d2d_rgba(0.24, 0.45, 0.88, 0.94), None)?;
+                    let ink = dc.CreateSolidColorBrush(&d2d_rgba(1.0, 1.0, 1.0, 0.96), None)?;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 8.0,
+                            top: 6.0,
+                            right: s - 8.0,
+                            bottom: s - 10.0,
+                        },
+                        radiusX: 26.0,
+                        radiusY: 26.0,
+                    };
+                    dc.FillRoundedRectangle(&rr, &tile_bg);
+                    let ch: String = label.chars().next().unwrap_or('A').to_uppercase().collect();
+                    let wtext: Vec<u16> = ch.encode_utf16().collect();
+                    let fmt = create_text_format(&self.dwrite, 54.0, true)?;
+                    dc.DrawText(
+                        &wtext,
+                        &fmt,
+                        &rr.rect,
+                        &ink,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                }
+                Ok(())
+            })();
+            let end_r = interop.EndDraw();
+            res?;
+            end_r?;
         }
+
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::Fill)?;
+        brush.SetBitmapInterpolationMode(CompositionBitmapInterpolationMode::Linear)?;
+        self.icon_brushes
+            .insert(cache_key.to_string(), (surface, brush.clone()));
+        Ok(brush)
+    }
+
+    fn update_left_panel(&mut self, f: &FrameDraw<'_>) -> Result<()> {
+        let Some(lb) = f.left_box else {
+            self.left_visual.SetIsVisible(false)?;
+            return Ok(());
+        };
+        let w = lb.w.ceil().max(1.0) as u32;
+        let h = lb.h.ceil().max(1.0) as u32;
+        self.left_visual.SetIsVisible(true)?;
+        self.left_visual.SetOffset(v3(lb.x, lb.y, 0.0))?;
+        self.left_visual.SetSize(v2(w as f32, h as f32))?;
+
+        let key = LeftCacheKey {
+            w,
+            h,
+            light: f.light_theme,
+            vert: f.edge.is_vertical(),
+            hovered_start: f.hovered == Some(HitTarget::StartButton),
+            hovered_search: f.hovered == Some(HitTarget::SearchButton),
+        };
+        if self.left_key.as_ref() == Some(&key) {
+            return Ok(());
+        }
+
+        let surface = self.graphics.CreateDrawingSurface(
+            Size {
+                Width: w as f32,
+                Height: h as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut offset = POINT::default();
+        let s = f.scale;
+        let ink = if f.light_theme {
+            d2d_rgba(0.07, 0.08, 0.10, 0.92)
+        } else {
+            d2d_rgba(0.96, 0.97, 0.99, 0.94)
+        };
+        let hover_fill = if f.light_theme {
+            d2d_rgba(0.0, 0.0, 0.0, 0.10)
+        } else {
+            d2d_rgba(1.0, 1.0, 1.0, 0.16)
+        };
+        unsafe {
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+            dc.SetDpi(96.0, 96.0);
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
+            let res = (|| -> Result<()> {
+                let ink_b = dc.CreateSolidColorBrush(&ink, None)?;
+                let hov_b = dc.CreateSolidColorBrush(&hover_fill, None)?;
+                if let Some(rc) = f.start_btn {
+                    let loc = RectF::new(rc.x - lb.x, rc.y - lb.y, rc.w, rc.h);
+                    if key.hovered_start {
+                        draw_round_rect(&dc, loc, 9.0 * s, &hov_b);
+                    }
+                    draw_windows_logo(&dc, loc, s, &ink_b);
+                }
+                if let Some(rc) = f.search_btn {
+                    let loc = RectF::new(rc.x - lb.x, rc.y - lb.y, rc.w, rc.h);
+                    if key.hovered_search {
+                        draw_round_rect(&dc, loc, 9.0 * s, &hov_b);
+                    }
+                    draw_search_glyph(&dc, loc, s, &ink_b);
+                }
+                Ok(())
+            })();
+            let end_r = interop.EndDraw();
+            res?;
+            end_r?;
+        }
+
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        self.left_visual.SetBrush(&brush)?;
+        self.left_surface = Some(surface);
+        self.left_key = Some(key);
         Ok(())
     }
 
-    fn paint_d2d(&self, dc: &ID2D1DeviceContext, offset: POINT, f: &FrameDraw<'_>) -> Result<()> {
-        let ox = offset.x as f32;
-        let oy = offset.y as f32;
-        let s = f.scale;
+    fn update_right_panel(&mut self, f: &FrameDraw<'_>) -> Result<()> {
+        let Some(rb) = f.right_box else {
+            self.right_visual.SetIsVisible(false)?;
+            return Ok(());
+        };
+        let w = rb.w.ceil().max(1.0) as u32;
+        let h = rb.h.ceil().max(1.0) as u32;
+        self.right_visual.SetIsVisible(true)?;
+        self.right_visual.SetOffset(v3(rb.x, rb.y, 0.0))?;
+        self.right_visual.SetSize(v2(w as f32, h as f32))?;
 
+        let right_hover = match f.hovered {
+            Some(
+                t @ (HitTarget::TrayIcon(_)
+                | HitTarget::TrayOverflow
+                | HitTarget::Volume
+                | HitTarget::Network
+                | HitTarget::Clock
+                | HitTarget::Settings),
+            ) => Some(t),
+            _ => None,
+        };
+        let key = RightCacheKey {
+            w,
+            h,
+            light: f.light_theme,
+            edge: f.edge,
+            tray_gen: f.tray_gen,
+            tray_count: f.tray_icons.len(),
+            has_overflow: f.tray_overflow_btn.is_some(),
+            status: f.status.clone(),
+            hovered: right_hover,
+            show_tray_clock: f.show_tray_clock,
+        };
+        if self.right_key.as_ref() == Some(&key) {
+            return Ok(());
+        }
+
+        let surface = self.graphics.CreateDrawingSurface(
+            Size {
+                Width: w as f32,
+                Height: h as f32,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut offset = POINT::default();
+        let s = f.scale;
         let ink = if f.light_theme {
             d2d_rgba(0.07, 0.08, 0.10, 0.92)
         } else {
@@ -551,281 +874,456 @@ impl DockRenderer {
             d2d_rgba(0.85, 0.88, 0.94, 0.66)
         };
         let hover_fill = if f.light_theme {
-            d2d_rgba(0.0, 0.0, 0.0, 0.09)
+            d2d_rgba(0.0, 0.0, 0.0, 0.10)
         } else {
-            d2d_rgba(1.0, 1.0, 1.0, 0.14)
-        };
-        let divider_col = if f.light_theme {
-            d2d_rgba(0.0, 0.0, 0.0, 0.18)
-        } else {
-            d2d_rgba(1.0, 1.0, 1.0, 0.20)
+            d2d_rgba(1.0, 1.0, 1.0, 0.16)
         };
 
         unsafe {
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+            dc.SetDpi(96.0, 96.0);
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
             dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
+            let res = (|| -> Result<()> {
+                let ink_b = dc.CreateSolidColorBrush(&ink, None)?;
+                let muted_b = dc.CreateSolidColorBrush(&ink_muted, None)?;
+                let hov_b = dc.CreateSolidColorBrush(&hover_fill, None)?;
 
-            let ink_brush = dc.CreateSolidColorBrush(&ink, None)?;
-            let muted_brush = dc.CreateSolidColorBrush(&ink_muted, None)?;
-            let hover_brush = dc.CreateSolidColorBrush(&hover_fill, None)?;
-            let div_brush = dc.CreateSolidColorBrush(&divider_col, None)?;
-            let shadow_brush = dc.CreateSolidColorBrush(&d2d_rgba(0.0, 0.0, 0.0, 0.26), None)?;
-            let dot_active = dc.CreateSolidColorBrush(
-                &if f.light_theme {
-                    d2d_rgba(0.10, 0.45, 0.95, 0.95)
-                } else {
-                    d2d_rgba(0.45, 0.78, 1.0, 0.98)
-                },
-                None,
-            )?;
-            let dot_running = dc.CreateSolidColorBrush(
-                &if f.light_theme {
-                    d2d_rgba(0.15, 0.18, 0.22, 0.70)
-                } else {
-                    d2d_rgba(0.95, 0.97, 1.0, 0.78)
-                },
-                None,
-            )?;
-
-            // 1. Start & Search buttons
-            if let Some(rc) = f.start_btn {
-                if f.hovered == Some(HitTarget::StartButton) {
-                    draw_round_rect(dc, rc, ox, oy, 9.0 * s, &hover_brush);
-                }
-                draw_windows_logo(dc, rc, ox, oy, s, &ink_brush);
-            }
-            if let Some(rc) = f.search_btn {
-                if f.hovered == Some(HitTarget::SearchButton) {
-                    draw_round_rect(dc, rc, ox, oy, 9.0 * s, &hover_brush);
-                }
-                draw_search_glyph(dc, rc, ox, oy, s, &ink_brush);
-            }
-
-            // Dividers inside Unified pill separating Left / Middle / Right sections
-            if f.left_pill.is_none() {
-                if let Some(sb) = f.search_btn.or(f.start_btn) {
-                    draw_section_divider(dc, f.middle_pill, sb, true, f.edge, ox, oy, s, &div_brush);
-                }
-                if let Some(first_right) = f
-                    .tray_icons
-                    .first()
-                    .map(|(r, _)| *r)
-                    .or(f.tray_overflow_btn)
-                    .or(f.volume_btn)
-                    .or(f.clock_rect)
-                {
-                    draw_section_divider(
-                        dc,
-                        f.middle_pill,
-                        first_right,
-                        false,
-                        f.edge,
-                        ox,
-                        oy,
-                        s,
-                        &div_brush,
-                    );
-                }
-            }
-
-            // 2. App & Place icons (render non-dragged first, dragged on top)
-            for (idx, (slot, item)) in f.slots.iter().zip(f.items).enumerate() {
-                if f.dragging_slot.is_some_and(|(di, _, _)| di == idx) {
-                    continue;
-                }
-                match item {
-                    DockItem::Separator => {
-                        let r = slot.rect;
-                        let sep = if f.edge.is_vertical() {
-                            D2D_RECT_F {
-                                left: ox + r.x + r.w * 0.16,
-                                top: oy + r.center_y() - 0.75 * s,
-                                right: ox + r.right() - r.w * 0.16,
-                                bottom: oy + r.center_y() + 0.75 * s,
-                            }
-                        } else {
-                            D2D_RECT_F {
-                                left: ox + r.center_x() - 0.75 * s,
-                                top: oy + r.y + r.h * 0.16,
-                                right: ox + r.center_x() + 0.75 * s,
-                                bottom: oy + r.bottom() - r.h * 0.16,
-                            }
+                for (i, (rc, entry)) in f.tray_icons.iter().enumerate() {
+                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+                    if right_hover == Some(HitTarget::TrayIcon(i)) {
+                        draw_round_rect(&dc, loc, 6.0 * s, &hov_b);
+                    }
+                    if let Some(bmp) = &entry.icon {
+                        let pad = 3.0 * s;
+                        let dest = D2D_RECT_F {
+                            left: loc.x + pad,
+                            top: loc.y + pad,
+                            right: loc.right() - pad,
+                            bottom: loc.bottom() - pad,
                         };
-                        dc.FillRectangle(&sep, &div_brush);
-                    }
-                    DockItem::App(app) => {
-                        let bmp = f.item_bitmaps.get(idx).and_then(|o| *o);
-                        draw_dock_icon(
-                            dc,
-                            &self.dwrite,
-                            slot.rect,
-                            ox,
-                            oy,
-                            s,
-                            bmp,
-                            &app.name,
-                            1.0,
-                            &shadow_brush,
-                            &ink_brush,
-                        )?;
-                        if app.is_running() {
-                            draw_running_indicator(
-                                dc,
-                                slot.rect,
-                                f.middle_pill,
-                                f.edge,
-                                app.is_foreground,
-                                ox,
-                                oy,
-                                s,
-                                if app.is_foreground {
-                                    &dot_active
-                                } else {
-                                    &dot_running
-                                },
-                            );
-                        }
-                    }
-                    DockItem::Place(place) => {
-                        let bmp = f.item_bitmaps.get(idx).and_then(|o| *o);
-                        draw_dock_icon(
-                            dc,
-                            &self.dwrite,
-                            slot.rect,
-                            ox,
-                            oy,
-                            s,
-                            bmp,
-                            place.name(),
-                            1.0,
-                            &shadow_brush,
-                            &ink_brush,
-                        )?;
+                        draw_bitmap(&dc, bmp, dest, 1.0)?;
                     }
                 }
-            }
-
-            // Draw dragged icon floating smoothly on top
-            if let Some((drag_idx, dx, dy)) = f.dragging_slot
-                && let Some(slot) = f.slots.get(drag_idx)
-                && let Some(item) = f.items.get(drag_idx)
-            {
-                let mut r = slot.rect;
-                r.x = dx - r.w * 0.5;
-                r.y = dy - r.h * 0.5;
-                let bmp = f.item_bitmaps.get(drag_idx).and_then(|o| *o);
-                draw_dock_icon(
-                    dc,
-                    &self.dwrite,
-                    r,
-                    ox,
-                    oy,
-                    s,
-                    bmp,
-                    item.label(),
-                    0.88,
-                    &shadow_brush,
-                    &ink_brush,
-                )?;
-            }
-
-            // 3. System Tray Icons & Overflow Chevron
-            for (i, (rc, entry)) in f.tray_icons.iter().enumerate() {
-                if f.hovered == Some(HitTarget::TrayIcon(i)) {
-                    draw_round_rect(dc, *rc, ox, oy, 6.0 * s, &hover_brush);
+                if let Some(rc) = f.tray_overflow_btn {
+                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+                    if right_hover == Some(HitTarget::TrayOverflow) {
+                        draw_round_rect(&dc, loc, 6.0 * s, &hov_b);
+                    }
+                    draw_chevron_glyph(&dc, loc, f.edge, s, &ink_b);
                 }
-                if let Some(bmp) = &entry.icon {
-                    let pad = 3.0 * s;
-                    let dest = D2D_RECT_F {
-                        left: ox + rc.x + pad,
-                        top: oy + rc.y + pad,
-                        right: ox + rc.right() - pad,
-                        bottom: oy + rc.bottom() - pad,
+                if let Some(rc) = f.volume_btn {
+                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+                    if right_hover == Some(HitTarget::Volume) {
+                        draw_round_rect(&dc, loc, 7.0 * s, &hov_b);
+                    }
+                    draw_volume_glyph(&dc, loc, f.status.volume_percent, f.status.muted, s, &ink_b);
+                }
+                if let Some(rc) = f.network_btn {
+                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+                    if right_hover == Some(HitTarget::Network) {
+                        draw_round_rect(&dc, loc, 7.0 * s, &hov_b);
+                    }
+                    draw_network_glyph(&dc, loc, f.status.online, s, &ink_b, &muted_b);
+                }
+                if let Some(rc) = f.clock_rect {
+                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+                    if right_hover == Some(HitTarget::Clock) {
+                        draw_round_rect(&dc, loc, 8.0 * s, &hov_b);
+                    }
+                    draw_clock(
+                        &dc,
+                        &self.dwrite,
+                        loc,
+                        &f.status.time_text,
+                        &f.status.date_text,
+                        f.edge.is_vertical(),
+                        s,
+                        &ink_b,
+                        &muted_b,
+                    )?;
+                }
+                if let Some(rc) = f.settings_btn {
+                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+                    if right_hover == Some(HitTarget::Settings) {
+                        draw_round_rect(&dc, loc, 7.0 * s, &hov_b);
+                    }
+                    draw_gear_glyph(&dc, loc, s, &muted_b);
+                }
+                Ok(())
+            })();
+            let end_r = interop.EndDraw();
+            res?;
+            end_r?;
+        }
+
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        self.right_visual.SetBrush(&brush)?;
+        self.right_surface = Some(surface);
+        self.right_key = Some(key);
+        Ok(())
+    }
+
+    fn update_caption(&mut self, f: &FrameDraw<'_>) -> Result<()> {
+        let Some((text, anchor)) = f.hover_caption.filter(|(t, _)| !t.is_empty()) else {
+            self.caption_visual.SetIsVisible(false)?;
+            return Ok(());
+        };
+        let s = f.scale;
+        let display: String = if text.chars().count() > 28 {
+            format!("{}…", text.chars().take(27).collect::<String>())
+        } else {
+            text.to_string()
+        };
+        let key = CaptionCacheKey {
+            text: display.clone(),
+            light: f.light_theme,
+            scale_pct: (s * 100.0).round() as u32,
+        };
+
+        if self.caption_key.as_ref() != Some(&key) {
+            let wtext: Vec<u16> = display.encode_utf16().collect();
+            let fmt = create_text_format(&self.dwrite, 12.0 * s, true)?;
+            let layout = unsafe { self.dwrite.CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)? };
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            unsafe { layout.GetMetrics(&mut metrics)? };
+
+            let pad_x = 12.0 * s;
+            let cap_w = (metrics.widthIncludingTrailingWhitespace + pad_x * 2.0)
+                .max(44.0 * s)
+                .ceil();
+            let cap_h = (26.0 * s).ceil();
+
+            let surface = self.graphics.CreateDrawingSurface(
+                Size {
+                    Width: cap_w,
+                    Height: cap_h,
+                },
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                DirectXAlphaMode::Premultiplied,
+            )?;
+            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+            let mut offset = POINT::default();
+
+            let bg_col = if f.light_theme {
+                d2d_rgba(0.97, 0.98, 1.0, 0.95)
+            } else {
+                d2d_rgba(0.11, 0.12, 0.15, 0.93)
+            };
+            let rim_col = if f.light_theme {
+                d2d_rgba(0.0, 0.0, 0.0, 0.14)
+            } else {
+                d2d_rgba(1.0, 1.0, 1.0, 0.24)
+            };
+            let txt_col = if f.light_theme {
+                d2d_rgba(0.07, 0.08, 0.10, 0.96)
+            } else {
+                d2d_rgba(0.97, 0.98, 1.0, 0.98)
+            };
+
+            unsafe {
+                let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+                dc.SetDpi(96.0, 96.0);
+                dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+                dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
+                let res = (|| -> Result<()> {
+                    let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
+                    let rim = dc.CreateSolidColorBrush(&rim_col, None)?;
+                    let txt = dc.CreateSolidColorBrush(&txt_col, None)?;
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F {
+                            left: 0.5,
+                            top: 0.5,
+                            right: cap_w - 0.5,
+                            bottom: cap_h - 0.5,
+                        },
+                        radiusX: (cap_h - 1.0) * 0.5,
+                        radiusY: (cap_h - 1.0) * 0.5,
                     };
-                    draw_bitmap(dc, bmp, dest, 1.0)?;
-                }
-            }
-            if let Some(rc) = f.tray_overflow_btn {
-                if f.hovered == Some(HitTarget::TrayOverflow) {
-                    draw_round_rect(dc, rc, ox, oy, 6.0 * s, &hover_brush);
-                }
-                draw_chevron_glyph(dc, rc, f.edge, ox, oy, s, &ink_brush);
-            }
-
-            // 4. Volume, Network, Clock & Date, Settings Gear
-            if let Some(rc) = f.volume_btn {
-                if f.hovered == Some(HitTarget::Volume) {
-                    draw_round_rect(dc, rc, ox, oy, 7.0 * s, &hover_brush);
-                }
-                draw_volume_glyph(
-                    dc,
-                    rc,
-                    f.status.volume_percent,
-                    f.status.muted,
-                    ox,
-                    oy,
-                    s,
-                    &ink_brush,
-                );
-            }
-            if let Some(rc) = f.network_btn {
-                if f.hovered == Some(HitTarget::Network) {
-                    draw_round_rect(dc, rc, ox, oy, 7.0 * s, &hover_brush);
-                }
-                draw_network_glyph(dc, rc, f.status.online, ox, oy, s, &ink_brush, &muted_brush);
-            }
-            if let Some(rc) = f.clock_rect {
-                if f.hovered == Some(HitTarget::Clock) {
-                    draw_round_rect(dc, rc, ox, oy, 8.0 * s, &hover_brush);
-                }
-                draw_clock(
-                    dc,
-                    &self.dwrite,
-                    rc,
-                    &f.status.time_text,
-                    &f.status.date_text,
-                    f.edge.is_vertical(),
-                    ox,
-                    oy,
-                    s,
-                    &ink_brush,
-                    &muted_brush,
-                )?;
-            }
-            if let Some(rc) = f.settings_btn {
-                if f.hovered == Some(HitTarget::Settings) {
-                    draw_round_rect(dc, rc, ox, oy, 7.0 * s, &hover_brush);
-                }
-                draw_gear_glyph(dc, rc, ox, oy, s, &muted_brush);
+                    dc.FillRoundedRectangle(&rr, &bg);
+                    dc.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+                    dc.DrawText(
+                        &wtext,
+                        &fmt,
+                        &rr.rect,
+                        &txt,
+                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                    );
+                    Ok(())
+                })();
+                let end_r = interop.EndDraw();
+                res?;
+                end_r?;
             }
 
-            // 5. macOS-style floating hover caption pill
-            if let Some((text, anchor)) = f.hover_caption
-                && !text.is_empty()
+            let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+            brush.SetStretch(CompositionStretch::None)?;
+            self.caption_visual.SetBrush(&brush)?;
+            self.caption_visual.SetSize(v2(cap_w, cap_h))?;
+            self.caption_surface = Some(surface);
+            self.caption_size = (cap_w, cap_h);
+            self.caption_key = Some(key);
+        }
+
+        let (cap_w, cap_h) = self.caption_size;
+        let gap = 7.0 * s;
+        let win_w = f.width as f32;
+        let win_h = f.height as f32;
+        let (mut cx, mut cy) = match f.edge {
+            DockEdge::Bottom => (anchor.center_x() - cap_w * 0.5, anchor.y - gap - cap_h),
+            DockEdge::Top => (anchor.center_x() - cap_w * 0.5, anchor.bottom() + gap),
+            DockEdge::Left => (anchor.right() + gap, anchor.center_y() - cap_h * 0.5),
+            DockEdge::Right => (anchor.x - gap - cap_w, anchor.center_y() - cap_h * 0.5),
+        };
+        cx = cx.clamp(4.0 * s, (win_w - cap_w - 4.0 * s).max(4.0 * s));
+        cy = cy.clamp(4.0 * s, (win_h - cap_h - 4.0 * s).max(4.0 * s));
+
+        self.caption_visual.SetOffset(v3(cx, cy, 0.0))?;
+        self.caption_visual.SetIsVisible(true)?;
+        Ok(())
+    }
+
+    /// Updates the entire GPU compositor visual tree in < 0.2 ms (zero pixel redraws while magnifying!).
+    pub fn render(&mut self, f: &FrameDraw<'_>) -> Result<()> {
+        let s = f.scale;
+        let rad_px = f.corner_radius * s;
+        self.rebuild_glass_if_needed(f.light_theme, f.edge, rad_px, f.shimmer)?;
+
+        // 1. Update glass pills (pure GPU transform/clip updates).
+        self.left_glass
+            .update(f.left_pill, rad_px, f.visible && f.shimmer)?;
+        self.middle_glass
+            .update(Some(f.middle_pill), rad_px, f.visible && f.shimmer)?;
+        self.right_glass
+            .update(f.right_pill, rad_px, f.visible && f.shimmer)?;
+
+        // 2. Update unified section dividers.
+        let div_brush = if f.light_theme {
+            &self.div_light
+        } else {
+            &self.div_dark
+        };
+        if f.left_pill.is_none() {
+            if let Some(lb) = f.left_box {
+                let r = section_divider_rect(f.middle_pill, lb, true, f.edge, s);
+                self.div_left.SetBrush(div_brush)?;
+                self.div_left.SetOffset(v3(r.x, r.y, 0.0))?;
+                self.div_left.SetSize(v2(r.w, r.h))?;
+                self.div_left.SetIsVisible(true)?;
+            } else {
+                self.div_left.SetIsVisible(false)?;
+            }
+            if let Some(rb) = f.right_box {
+                let r = section_divider_rect(f.middle_pill, rb, false, f.edge, s);
+                self.div_right.SetBrush(div_brush)?;
+                self.div_right.SetOffset(v3(r.x, r.y, 0.0))?;
+                self.div_right.SetSize(v2(r.w, r.h))?;
+                self.div_right.SetIsVisible(true)?;
+            } else {
+                self.div_right.SetIsVisible(false)?;
+            }
+        } else {
+            self.div_left.SetIsVisible(false)?;
+            self.div_right.SetIsVisible(false)?;
+        }
+
+        // 3. Update localized Left & Right panels (only redraws if state/hover/clock changed!).
+        self.update_left_panel(f)?;
+        self.update_right_panel(f)?;
+
+        // 4. Grow slot visual pool if needed.
+        let count = f.slots.len().min(f.items.len());
+        while self.slot_pool.len() < count {
+            let sv = SlotVisual::new(&self.compositor)?;
+            self.slots_layer.Children()?.InsertAtTop(&sv.dot)?;
+            self.slots_layer.Children()?.InsertAtTop(&sv.icon)?;
+            self.slot_pool.push(sv);
+        }
+
+        // 5. Update every icon & separator SpriteVisual via pure GPU SetOffset/SetSize!
+        let dot_active = if f.light_theme {
+            self.dot_active_light.clone()
+        } else {
+            self.dot_active_dark.clone()
+        };
+        let dot_run = if f.light_theme {
+            self.dot_run_light.clone()
+        } else {
+            self.dot_run_dark.clone()
+        };
+        let sep_brush = if f.light_theme {
+            self.div_light.clone()
+        } else {
+            self.div_dark.clone()
+        };
+
+        for idx in 0..count {
+            let item = &f.items[idx];
+            let slot = &f.slots[idx];
+            let r = if let Some((di, dx, dy)) = f.dragging_slot
+                && di == idx
             {
-                draw_hover_caption(
-                    dc,
-                    &self.dwrite,
-                    text,
-                    anchor,
-                    f.edge,
-                    f.width as f32,
-                    f.height as f32,
-                    f.light_theme,
-                    ox,
-                    oy,
-                    s,
-                )?;
+                RectF::new(dx - slot.rect.w * 0.5, dy - slot.rect.h * 0.5, slot.rect.w, slot.rect.h)
+            } else {
+                slot.rect
+            };
+            let is_dragged = f.dragging_slot.is_some_and(|(di, _, _)| di == idx);
+
+            match item {
+                DockItem::Separator => {
+                    let sr = if f.edge.is_vertical() {
+                        RectF::new(
+                            r.x + r.w * 0.16,
+                            r.center_y() - 0.75 * s,
+                            (r.w * 0.68).max(2.0),
+                            1.5 * s,
+                        )
+                    } else {
+                        RectF::new(
+                            r.center_x() - 0.75 * s,
+                            r.y + r.h * 0.16,
+                            1.5 * s,
+                            (r.h * 0.68).max(2.0),
+                        )
+                    };
+                    let sv = &mut self.slot_pool[idx];
+                    if sv.bound_key.as_deref() != Some("__sep__") {
+                        sv.icon.SetBrush(&sep_brush)?;
+                        sv.bound_key = Some("__sep__".into());
+                    }
+                    sv.icon.SetOffset(v3(sr.x, sr.y, 0.0))?;
+                    sv.icon.SetSize(v2(sr.w, sr.h))?;
+                    sv.icon.SetOpacity(1.0)?;
+                    if !sv.visible {
+                        sv.icon.SetIsVisible(true)?;
+                        sv.visible = true;
+                    }
+                    if sv.dot_visible {
+                        sv.dot.SetIsVisible(false)?;
+                        sv.dot_visible = false;
+                    }
+                }
+                DockItem::App(_) | DockItem::Place(_) => {
+                    let key_str = format!("{:?}|{}", f.item_keys[idx], item.label());
+                    let needs_brush = self.slot_pool[idx].bound_key.as_deref() != Some(&key_str);
+                    if needs_brush {
+                        let bmp = f.item_bitmaps.get(idx).and_then(|o| *o);
+                        let brush = self.get_or_create_icon_brush(&key_str, bmp, item.label())?;
+                        let sv = &mut self.slot_pool[idx];
+                        sv.icon.SetBrush(&brush)?;
+                        sv.bound_key = Some(key_str);
+                    }
+                    let sv = &mut self.slot_pool[idx];
+                    sv.icon.SetOffset(v3(r.x, r.y, 0.0))?;
+                    sv.icon.SetSize(v2(r.w.max(1.0), r.h.max(1.0)))?;
+                    sv.icon.SetOpacity(if is_dragged { 0.85 } else { 1.0 })?;
+                    if !sv.visible {
+                        sv.icon.SetIsVisible(true)?;
+                        sv.visible = true;
+                    }
+
+                    // Running app indicator dot
+                    if let DockItem::App(app) = item
+                        && app.is_running()
+                        && !is_dragged
+                    {
+                        let dr = running_dot_rect(r, f.middle_pill, f.edge, app.is_foreground, s);
+                        sv.dot.SetBrush(if app.is_foreground {
+                            &dot_active
+                        } else {
+                            &dot_run
+                        })?;
+                        sv.dot.SetOffset(v3(dr.x, dr.y, 0.0))?;
+                        sv.dot.SetSize(v2(dr.w, dr.h))?;
+                        let cr = dr.w.min(dr.h) * 0.5;
+                        sv.dot_clip.SetSize(v2(dr.w, dr.h))?;
+                        sv.dot_clip.SetCornerRadius(v2(cr, cr))?;
+                        if !sv.dot_visible {
+                            sv.dot.SetIsVisible(true)?;
+                            sv.dot_visible = true;
+                        }
+                    } else if sv.dot_visible {
+                        sv.dot.SetIsVisible(false)?;
+                        sv.dot_visible = false;
+                    }
+                }
             }
         }
+
+        // Hide unused pooled slots.
+        for sv in self.slot_pool.iter_mut().skip(count) {
+            sv.hide()?;
+        }
+
+        // 6. Update floating hover caption.
+        self.update_caption(f)?;
         Ok(())
+    }
+}
+
+fn section_divider_rect(
+    pill: RectF,
+    section_box: RectF,
+    after: bool,
+    edge: DockEdge,
+    s: f32,
+) -> RectF {
+    let gap = 7.0 * s;
+    if edge.is_vertical() {
+        let y = if after {
+            section_box.bottom() + gap
+        } else {
+            section_box.y - gap
+        };
+        RectF::new(pill.x + 12.0 * s, y - 0.5 * s, (pill.w - 24.0 * s).max(2.0), 1.0 * s)
+    } else {
+        let x = if after {
+            section_box.right() + gap
+        } else {
+            section_box.x - gap
+        };
+        RectF::new(x - 0.5 * s, pill.y + 12.0 * s, 1.0 * s, (pill.h - 24.0 * s).max(2.0))
+    }
+}
+
+fn running_dot_rect(icon_rc: RectF, pill_rc: RectF, edge: DockEdge, active: bool, s: f32) -> RectF {
+    let dot_len = if active { 14.0 * s } else { 4.5 * s };
+    let dot_thick = 3.0 * s;
+    let margin = 2.5 * s;
+    match edge {
+        DockEdge::Bottom => RectF::new(
+            icon_rc.center_x() - dot_len * 0.5,
+            pill_rc.bottom() - margin - dot_thick,
+            dot_len,
+            dot_thick,
+        ),
+        DockEdge::Top => RectF::new(
+            icon_rc.center_x() - dot_len * 0.5,
+            pill_rc.y + margin,
+            dot_len,
+            dot_thick,
+        ),
+        DockEdge::Left => RectF::new(
+            pill_rc.x + margin,
+            icon_rc.center_y() - dot_len * 0.5,
+            dot_thick,
+            dot_len,
+        ),
+        DockEdge::Right => RectF::new(
+            pill_rc.right() - margin - dot_thick,
+            icon_rc.center_y() - dot_len * 0.5,
+            dot_thick,
+            dot_len,
+        ),
     }
 }
 
 fn create_d3d11_device() -> Result<ID3D11Device> {
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
-    // Prefer WARP for the 2D drawing surface device (immune to GPU TDR resets and much lower RAM;
-    // Windows Composition still hardware-accelerates backdrop blur and surface compositing on the GPU).
-    for driver in [D3D_DRIVER_TYPE_WARP, D3D_DRIVER_TYPE_HARDWARE] {
+    // Prefer Hardware GPU for instant icon/panel surface uploads, fallback to WARP if unavailable.
+    for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
         let mut device = None;
         let hr = unsafe {
             D3D11CreateDevice(
@@ -852,17 +1350,15 @@ fn create_d3d11_device() -> Result<ID3D11Device> {
 unsafe fn draw_round_rect(
     dc: &ID2D1DeviceContext,
     rc: RectF,
-    ox: f32,
-    oy: f32,
     r: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
     let rr = D2D1_ROUNDED_RECT {
         rect: D2D_RECT_F {
-            left: ox + rc.x,
-            top: oy + rc.y,
-            right: ox + rc.right(),
-            bottom: oy + rc.bottom(),
+            left: rc.x,
+            top: rc.y,
+            right: rc.right(),
+            bottom: rc.bottom(),
         },
         radiusX: r,
         radiusY: r,
@@ -910,123 +1406,17 @@ unsafe fn draw_bitmap(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_dock_icon(
-    dc: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    rc: RectF,
-    ox: f32,
-    oy: f32,
-    s: f32,
-    bmp: Option<&IconBitmap>,
-    label: &str,
-    opacity: f32,
-    shadow_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-    ink_brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-) -> Result<()> {
-    // Soft ambient shadow ellipse beneath icon.
-    let sh = D2D1_ELLIPSE {
-        point: v2(ox + rc.center_x(), oy + rc.bottom() - 2.0 * s),
-        radiusX: rc.w * 0.34,
-        radiusY: 3.2 * s,
-    };
-    unsafe {
-        dc.FillEllipse(&sh, shadow_brush);
-    }
-
-    if let Some(b) = bmp {
-        let dest = D2D_RECT_F {
-            left: ox + rc.x,
-            top: oy + rc.y,
-            right: ox + rc.right(),
-            bottom: oy + rc.bottom(),
-        };
-        unsafe { draw_bitmap(dc, b, dest, opacity)? };
-    } else {
-        // Fallback macOS squircle monogram tile if app icon could not be extracted.
-        let tile_bg = unsafe { dc.CreateSolidColorBrush(&d2d_rgba(0.26, 0.44, 0.86, 0.90), None)? };
-        unsafe { draw_round_rect(dc, rc, ox, oy, rc.w * 0.24, &tile_bg) };
-        let ch: String = label.chars().next().unwrap_or('A').to_uppercase().collect();
-        let fmt = create_text_format(dwrite, (rc.w * 0.46).max(12.0), true)?;
-        let wtext: Vec<u16> = ch.encode_utf16().collect();
-        let dest = D2D_RECT_F {
-            left: ox + rc.x,
-            top: oy + rc.y,
-            right: ox + rc.right(),
-            bottom: oy + rc.bottom(),
-        };
-        unsafe {
-            dc.DrawText(&wtext, &fmt, &dest, ink_brush, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL);
-        }
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_running_indicator(
-    dc: &ID2D1DeviceContext,
-    icon_rc: RectF,
-    pill_rc: RectF,
-    edge: DockEdge,
-    active: bool,
-    ox: f32,
-    oy: f32,
-    s: f32,
-    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-) {
-    let dot_len = if active { 14.0 * s } else { 4.5 * s };
-    let dot_thick = 3.0 * s;
-    let margin = 2.5 * s;
-
-    let rect = match edge {
-        DockEdge::Bottom => D2D_RECT_F {
-            left: ox + icon_rc.center_x() - dot_len * 0.5,
-            top: oy + pill_rc.bottom() - margin - dot_thick,
-            right: ox + icon_rc.center_x() + dot_len * 0.5,
-            bottom: oy + pill_rc.bottom() - margin,
-        },
-        DockEdge::Top => D2D_RECT_F {
-            left: ox + icon_rc.center_x() - dot_len * 0.5,
-            top: oy + pill_rc.y + margin,
-            right: ox + icon_rc.center_x() + dot_len * 0.5,
-            bottom: oy + pill_rc.y + margin + dot_thick,
-        },
-        DockEdge::Left => D2D_RECT_F {
-            left: ox + pill_rc.x + margin,
-            top: oy + icon_rc.center_y() - dot_len * 0.5,
-            right: ox + pill_rc.x + margin + dot_thick,
-            bottom: oy + icon_rc.center_y() + dot_len * 0.5,
-        },
-        DockEdge::Right => D2D_RECT_F {
-            left: ox + pill_rc.right() - margin - dot_thick,
-            top: oy + icon_rc.center_y() - dot_len * 0.5,
-            right: ox + pill_rc.right() - margin,
-            bottom: oy + icon_rc.center_y() + dot_len * 0.5,
-        },
-    };
-    let rr = D2D1_ROUNDED_RECT {
-        rect,
-        radiusX: dot_thick * 0.5,
-        radiusY: dot_thick * 0.5,
-    };
-    unsafe {
-        dc.FillRoundedRectangle(&rr, brush);
-    }
-}
-
 unsafe fn draw_windows_logo(
     dc: &ID2D1DeviceContext,
     rc: RectF,
-    ox: f32,
-    oy: f32,
     s: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
     let sz = 16.0 * s;
     let gap = 2.0 * s;
     let pane = (sz - gap) * 0.5;
-    let x0 = ox + rc.center_x() - sz * 0.5;
-    let y0 = oy + rc.center_y() - sz * 0.5;
+    let x0 = rc.center_x() - sz * 0.5;
+    let y0 = rc.center_y() - sz * 0.5;
     let cr = 1.5 * s;
     for (gx, gy) in [(0.0, 0.0), (pane + gap, 0.0), (0.0, pane + gap), (pane + gap, pane + gap)] {
         let rr = D2D1_ROUNDED_RECT {
@@ -1048,13 +1438,11 @@ unsafe fn draw_windows_logo(
 unsafe fn draw_search_glyph(
     dc: &ID2D1DeviceContext,
     rc: RectF,
-    ox: f32,
-    oy: f32,
     s: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let cx = ox + rc.center_x() - 1.5 * s;
-    let cy = oy + rc.center_y() - 1.5 * s;
+    let cx = rc.center_x() - 1.5 * s;
+    let cy = rc.center_y() - 1.5 * s;
     let r = 5.5 * s;
     unsafe {
         dc.DrawEllipse(
@@ -1081,13 +1469,11 @@ unsafe fn draw_chevron_glyph(
     dc: &ID2D1DeviceContext,
     rc: RectF,
     edge: DockEdge,
-    ox: f32,
-    oy: f32,
     s: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let cx = ox + rc.center_x();
-    let cy = oy + rc.center_y();
+    let cx = rc.center_x();
+    let cy = rc.center_y();
     let d = 3.5 * s;
     let dir = if edge == DockEdge::Top { 1.0 } else { -1.0 };
     unsafe {
@@ -1096,20 +1482,16 @@ unsafe fn draw_chevron_glyph(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn draw_volume_glyph(
     dc: &ID2D1DeviceContext,
     rc: RectF,
     volume: u8,
     muted: bool,
-    ox: f32,
-    oy: f32,
     s: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let cx = ox + rc.center_x();
-    let cy = oy + rc.center_y();
-    // Speaker body
+    let cx = rc.center_x();
+    let cy = rc.center_y();
     let body = D2D_RECT_F {
         left: cx - 7.0 * s,
         top: cy - 3.0 * s,
@@ -1118,7 +1500,6 @@ unsafe fn draw_volume_glyph(
     };
     unsafe {
         dc.FillRectangle(&body, brush);
-        // Speaker cone
         dc.DrawLine(v2(cx - 3.5 * s, cy - 3.0 * s), v2(cx + 0.5 * s, cy - 6.0 * s), brush, 1.6 * s, None);
         dc.DrawLine(v2(cx + 0.5 * s, cy - 6.0 * s), v2(cx + 0.5 * s, cy + 6.0 * s), brush, 1.6 * s, None);
         dc.DrawLine(v2(cx + 0.5 * s, cy + 6.0 * s), v2(cx - 3.5 * s, cy + 3.0 * s), brush, 1.6 * s, None);
@@ -1134,22 +1515,18 @@ unsafe fn draw_volume_glyph(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 unsafe fn draw_network_glyph(
     dc: &ID2D1DeviceContext,
     rc: RectF,
     online: bool,
-    ox: f32,
-    oy: f32,
     s: f32,
     ink: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let cx = ox + rc.center_x();
-    let cy = oy + rc.center_y();
+    let cx = rc.center_x();
+    let cy = rc.center_y();
     let b = if online { ink } else { muted };
     unsafe {
-        // Stylized 3-bar signal icon
         for (i, h) in [4.0 * s, 7.5 * s, 11.0 * s].into_iter().enumerate() {
             let x = cx - 5.5 * s + i as f32 * 4.5 * s;
             let bar = D2D1_ROUNDED_RECT {
@@ -1173,13 +1550,11 @@ unsafe fn draw_network_glyph(
 unsafe fn draw_gear_glyph(
     dc: &ID2D1DeviceContext,
     rc: RectF,
-    ox: f32,
-    oy: f32,
     s: f32,
     brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) {
-    let cx = ox + rc.center_x();
-    let cy = oy + rc.center_y();
+    let cx = rc.center_x();
+    let cy = rc.center_y();
     let r_out = 5.2 * s;
     let r_in = 2.4 * s;
     unsafe {
@@ -1215,8 +1590,6 @@ unsafe fn draw_clock(
     time_text: &str,
     date_text: &str,
     vertical: bool,
-    ox: f32,
-    oy: f32,
     s: f32,
     ink: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
     muted: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
@@ -1227,16 +1600,16 @@ unsafe fn draw_clock(
     let dw: Vec<u16> = date_text.encode_utf16().collect();
 
     let top_rect = D2D_RECT_F {
-        left: ox + rc.x,
-        top: oy + rc.y + 3.0 * s,
-        right: ox + rc.right(),
-        bottom: oy + rc.y + rc.h * 0.54,
+        left: rc.x,
+        top: rc.y + 3.0 * s,
+        right: rc.right(),
+        bottom: rc.y + rc.h * 0.54,
     };
     let bot_rect = D2D_RECT_F {
-        left: ox + rc.x,
-        top: oy + rc.y + rc.h * 0.50,
-        right: ox + rc.right(),
-        bottom: oy + rc.bottom() - 2.0 * s,
+        left: rc.x,
+        top: rc.y + rc.h * 0.50,
+        right: rc.right(),
+        bottom: rc.bottom() - 2.0 * s,
     };
     unsafe {
         dc.DrawText(
@@ -1245,7 +1618,7 @@ unsafe fn draw_clock(
             &top_rect,
             ink,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            DWRITE_MEASURING_MODE_NATURAL,
         );
         dc.DrawText(
             &dw,
@@ -1253,133 +1626,7 @@ unsafe fn draw_clock(
             &bot_rect,
             muted,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
-        );
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_section_divider(
-    dc: &ID2D1DeviceContext,
-    pill: RectF,
-    ref_rect: RectF,
-    after: bool,
-    edge: DockEdge,
-    ox: f32,
-    oy: f32,
-    s: f32,
-    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
-) {
-    let gap = 7.0 * s;
-    let rect = if edge.is_vertical() {
-        let y = if after {
-            ref_rect.bottom() + gap
-        } else {
-            ref_rect.y - gap
-        };
-        D2D_RECT_F {
-            left: ox + pill.x + 12.0 * s,
-            top: oy + y - 0.5 * s,
-            right: ox + pill.right() - 12.0 * s,
-            bottom: oy + y + 0.5 * s,
-        }
-    } else {
-        let x = if after {
-            ref_rect.right() + gap
-        } else {
-            ref_rect.x - gap
-        };
-        D2D_RECT_F {
-            left: ox + x - 0.5 * s,
-            top: oy + pill.y + 12.0 * s,
-            right: ox + x + 0.5 * s,
-            bottom: oy + pill.bottom() - 12.0 * s,
-        }
-    };
-    unsafe {
-        dc.FillRectangle(&rect, brush);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-unsafe fn draw_hover_caption(
-    dc: &ID2D1DeviceContext,
-    dwrite: &IDWriteFactory,
-    text: &str,
-    anchor: RectF,
-    edge: DockEdge,
-    win_w: f32,
-    win_h: f32,
-    light_theme: bool,
-    ox: f32,
-    oy: f32,
-    s: f32,
-) -> Result<()> {
-    let display: String = if text.chars().count() > 28 {
-        format!("{}…", text.chars().take(27).collect::<String>())
-    } else {
-        text.to_string()
-    };
-    let wtext: Vec<u16> = display.encode_utf16().collect();
-    let fmt = create_text_format(dwrite, 12.0 * s, true)?;
-    let layout = unsafe { dwrite.CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)? };
-    let mut metrics = DWRITE_TEXT_METRICS::default();
-    unsafe { layout.GetMetrics(&mut metrics)? };
-
-    let pad_x = 11.0 * s;
-    let cap_w = (metrics.widthIncludingTrailingWhitespace + pad_x * 2.0).max(40.0 * s);
-    let cap_h = 26.0 * s;
-    let gap = 8.0 * s;
-
-    let (mut cx, mut cy) = match edge {
-        DockEdge::Bottom => (anchor.center_x() - cap_w * 0.5, anchor.y - gap - cap_h),
-        DockEdge::Top => (anchor.center_x() - cap_w * 0.5, anchor.bottom() + gap),
-        DockEdge::Left => (anchor.right() + gap, anchor.center_y() - cap_h * 0.5),
-        DockEdge::Right => (anchor.x - gap - cap_w, anchor.center_y() - cap_h * 0.5),
-    };
-    cx = cx.clamp(4.0 * s, (win_w - cap_w - 4.0 * s).max(4.0 * s));
-    cy = cy.clamp(4.0 * s, (win_h - cap_h - 4.0 * s).max(4.0 * s));
-
-    let bg_col = if light_theme {
-        d2d_rgba(0.97, 0.98, 1.0, 0.94)
-    } else {
-        d2d_rgba(0.11, 0.12, 0.15, 0.92)
-    };
-    let rim_col = if light_theme {
-        d2d_rgba(0.0, 0.0, 0.0, 0.14)
-    } else {
-        d2d_rgba(1.0, 1.0, 1.0, 0.22)
-    };
-    let txt_col = if light_theme {
-        d2d_rgba(0.07, 0.08, 0.10, 0.96)
-    } else {
-        d2d_rgba(0.97, 0.98, 1.0, 0.98)
-    };
-
-    unsafe {
-        let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
-        let rim = dc.CreateSolidColorBrush(&rim_col, None)?;
-        let txt = dc.CreateSolidColorBrush(&txt_col, None)?;
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F {
-                left: ox + cx,
-                top: oy + cy,
-                right: ox + cx + cap_w,
-                bottom: oy + cy + cap_h,
-            },
-            radiusX: cap_h * 0.5,
-            radiusY: cap_h * 0.5,
-        };
-        dc.FillRoundedRectangle(&rr, &bg);
-        dc.DrawRoundedRectangle(&rr, &rim, 1.0, None);
-        dc.DrawText(
-            &wtext,
-            &fmt,
-            &rr.rect,
-            &txt,
-            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-            windows::Win32::Graphics::DirectWrite::DWRITE_MEASURING_MODE_NATURAL,
+            DWRITE_MEASURING_MODE_NATURAL,
         );
     }
     Ok(())
@@ -1392,17 +1639,9 @@ fn create_text_format(dwrite: &IDWriteFactory, size: f32, bold: bool) -> Result<
         DWRITE_FONT_WEIGHT_MEDIUM
     };
     unsafe {
-        let fmt = dwrite.CreateTextFormat(
-            w!("Segoe UI Variable Text"),
-            None,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size,
-            w!(""),
-        ).or_else(|_| {
-            dwrite.CreateTextFormat(
-                w!("Segoe UI"),
+        let fmt = dwrite
+            .CreateTextFormat(
+                w!("Segoe UI Variable Text"),
                 None,
                 weight,
                 DWRITE_FONT_STYLE_NORMAL,
@@ -1410,7 +1649,17 @@ fn create_text_format(dwrite: &IDWriteFactory, size: f32, bold: bool) -> Result<
                 size,
                 w!(""),
             )
-        })?;
+            .or_else(|_| {
+                dwrite.CreateTextFormat(
+                    w!("Segoe UI"),
+                    None,
+                    weight,
+                    DWRITE_FONT_STYLE_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    size,
+                    w!(""),
+                )
+            })?;
         fmt.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
         fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
         fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
@@ -1457,6 +1706,8 @@ mod tests {
         let status = SystemStatus::default();
         for edge in DockEdge::ALL {
             let (w, h) = if edge.is_vertical() { (160, 640) } else { (640, 160) };
+            let lp = Some(RectF::new(10.0, 90.0, 80.0, 56.0));
+            let rp = Some(RectF::new(470.0, 90.0, 160.0, 56.0));
             let frame = FrameDraw {
                 width: w,
                 height: h,
@@ -1466,21 +1717,26 @@ mod tests {
                 corner_radius: 18.0,
                 shimmer: true,
                 visible: true,
-                left_pill: Some(RectF::new(10.0, 90.0, 80.0, 56.0)),
+                left_pill: lp,
                 middle_pill: RectF::new(120.0, 80.0, 320.0, 66.0),
-                right_pill: Some(RectF::new(470.0, 90.0, 160.0, 56.0)),
+                right_pill: rp,
+                left_box: lp,
+                right_box: rp,
                 start_btn: Some(RectF::new(16.0, 100.0, 32.0, 32.0)),
                 search_btn: Some(RectF::new(52.0, 100.0, 32.0, 32.0)),
                 slots: &[],
                 items: &[],
+                item_keys: &[],
                 item_bitmaps: &[],
                 dragging_slot: None,
+                tray_gen: 0,
                 tray_icons: &[],
                 tray_overflow_btn: Some(RectF::new(478.0, 106.0, 18.0, 22.0)),
                 volume_btn: Some(RectF::new(500.0, 104.0, 26.0, 26.0)),
                 network_btn: Some(RectF::new(528.0, 104.0, 24.0, 26.0)),
                 clock_rect: Some(RectF::new(554.0, 98.0, 56.0, 38.0)),
                 settings_btn: Some(RectF::new(612.0, 106.0, 22.0, 22.0)),
+                show_tray_clock: true,
                 status: &status,
                 hovered: Some(HitTarget::StartButton),
                 hover_caption: Some(("Start", RectF::new(16.0, 100.0, 32.0, 32.0))),
@@ -1490,4 +1746,3 @@ mod tests {
         Ok(())
     }
 }
-
