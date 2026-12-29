@@ -1,0 +1,246 @@
+//! Live Windows 11 top-level running window discovery, foreground resolution, and fullscreen detection.
+
+use std::ffi::c_void;
+
+use dock_core::geometry::Rect;
+use dock_core::model::RunningWindow;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
+use windows::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+};
+use windows::core::{BOOL, PWSTR};
+
+fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
+    if pid == 0 {
+        return (None, None);
+    }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return (None, None);
+        };
+        let mut exe = None;
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, PROCESS_NAME_FORMAT(0), PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok()
+            && len > 0
+        {
+            exe = Some(String::from_utf16_lossy(&buf[..len as usize]));
+        }
+
+        let mut aumid = None;
+        let mut alen = 0u32;
+        let _ = GetApplicationUserModelId(h, &mut alen, None);
+        if alen > 1 && alen < 512 {
+            let mut abuf = vec![0u16; alen as usize];
+            if GetApplicationUserModelId(h, &mut alen, Some(PWSTR(abuf.as_mut_ptr()))).is_ok() {
+                let s = String::from_utf16_lossy(&abuf[..alen.saturating_sub(1) as usize]);
+                if !s.is_empty() {
+                    aumid = Some(s);
+                }
+            }
+        }
+        let _ = CloseHandle(h);
+        (exe, aumid)
+    }
+}
+
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast::<c_void>(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+    }
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        String::new()
+    }
+}
+
+fn window_title(hwnd: HWND) -> String {
+    let len = unsafe { GetWindowTextLengthW(hwnd) };
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len + 1) as usize];
+    let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+    if n > 0 {
+        String::from_utf16_lossy(&buf[..n as usize])
+    } else {
+        String::new()
+    }
+}
+
+fn is_ignored_shell_class(class: &str) -> bool {
+    matches!(
+        class,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+            | "Shell_InputSwitchTopLevelWindow"
+            | "Xaml_WindowedPopupClass"
+            | "ForegroundStaging"
+            | "MultitaskingViewFrame"
+    )
+}
+
+struct EnumState {
+    own_pid: u32,
+    out: Vec<RunningWindow>,
+}
+
+unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let state = &mut *(lparam.0 as *mut EnumState);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 || pid == state.own_pid {
+            return BOOL(1);
+        }
+
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        let is_app = ex & WS_EX_APPWINDOW.0 != 0;
+        if !is_app {
+            if ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0 {
+                return BOOL(1);
+            }
+            if GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.0.is_null()) {
+                return BOOL(1);
+            }
+        }
+
+        if is_cloaked(hwnd) {
+            return BOOL(1);
+        }
+
+        let class = window_class(hwnd);
+        if is_ignored_shell_class(&class) {
+            return BOOL(1);
+        }
+
+        let title = window_title(hwnd);
+        if title.is_empty() && !is_app {
+            return BOOL(1);
+        }
+
+        let (exe, aumid) = process_exe_and_aumid(pid);
+        // Skip explorer desktop shell host windows that aren't File Explorer folders.
+        if let Some(ref e) = exe
+            && e.to_ascii_lowercase().ends_with(r"\explorer.exe")
+            && class != "CabinetWClass"
+            && class != "ExploreWClass"
+        {
+            return BOOL(1);
+        }
+
+        let minimized = IsIconic(hwnd).as_bool();
+        state.out.push(RunningWindow {
+            hwnd: hwnd.0 as isize,
+            title,
+            exe,
+            aumid,
+            minimized,
+        });
+    }
+    BOOL(1)
+}
+
+/// Lists all visible, uncloaked user application windows on the active virtual desktop.
+pub fn list_running_windows() -> Vec<RunningWindow> {
+    let mut state = EnumState {
+        own_pid: std::process::id(),
+        out: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_windows_cb),
+            LPARAM(&mut state as *mut EnumState as isize),
+        );
+    }
+    state.out
+}
+
+/// Resolves the root application HWND that currently holds foreground focus.
+pub fn foreground_app_hwnd() -> isize {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return 0;
+        }
+        let ex = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+        let own_btn = ex & WS_EX_APPWINDOW.0 != 0;
+        let owner = GetAncestor(fg, GA_ROOTOWNER);
+        let root = GetAncestor(fg, GA_ROOT);
+        let owner = if owner.0.is_null() { fg } else { owner };
+        let root = if root.0.is_null() { fg } else { root };
+        let chosen = if owner == fg && root != fg {
+            root
+        } else if own_btn && root == fg {
+            fg
+        } else {
+            owner
+        };
+        chosen.0 as isize
+    }
+}
+
+/// Returns true if a genuine fullscreen application (game, video player, F11 browser) covers `monitor`.
+pub fn is_fullscreen_on_monitor(monitor: Rect) -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(fg, Some(&mut pid));
+        if pid == 0 || pid == std::process::id() {
+            return false;
+        }
+        let class = window_class(fg);
+        if is_ignored_shell_class(&class) {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let covers = r.left <= monitor.left
+            && r.top <= monitor.top
+            && r.right >= monitor.right
+            && r.bottom >= monitor.bottom;
+        if !covers {
+            return false;
+        }
+        // A borderless fullscreen app lacks normal titlebar+sizing chrome, or covers the entire monitor.
+        let style = GetWindowLongPtrW(fg, GWL_STYLE) as u32;
+        let has_chrome = (style & WS_CAPTION.0 == WS_CAPTION.0) && (style & WS_THICKFRAME.0 != 0);
+        !has_chrome || (r.right - r.left >= monitor.width() && r.bottom - r.top >= monitor.height())
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "dock-guard"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "macos-dock-guard"
+path = "src/main.rs"
+
+[dependencies]
+dock-core.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

@@ -1,0 +1,313 @@
+//! Standalone crash-recovery watchdog (`macos-dock-guard.exe`).
+//!
+//! Spawned out-of-job by `macos-dock.exe` before Explorer's Windows 11 taskbar is hidden.
+//! Sleeps with 0% CPU on `WaitForMultipleObjects([host_process, stop_event])`. If `macos-dock.exe`
+//! dies without signaling `stop_event`, this guard immediately restores `Shell_TrayWnd`,
+//! `Shell_SecondaryTrayWnd`, and the user's original taskbar auto-hide setting.
+
+#![windows_subsystem = "windows"]
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use dock_core::config::DockConfig;
+use dock_core::guard_state::{ShellStateFile, is_taskbar_class};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{
+    EVENT_MODIFY_STATE, GetProcessTimes, INFINITE, OpenEventW, OpenProcess, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, QueryFullProcessImageNameW, SetEvent,
+    SYNCHRONIZATION_ACCESS_RIGHTS, WaitForMultipleObjects,
+};
+use windows::Win32::UI::Shell::{
+    ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindowVisible, SWP_ASYNCWINDOWPOS,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos,
+};
+use windows::core::{BOOL, PCWSTR, PWSTR};
+
+fn to_wide(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
+fn explorer_exe_path() -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("explorer.exe")
+}
+
+fn runs_windows_explorer(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let path = unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let r = QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        );
+        let _ = CloseHandle(h);
+        if r.is_err() {
+            return false;
+        }
+        PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
+    };
+    path.as_os_str()
+        .eq_ignore_ascii_case(explorer_exe_path().as_os_str())
+}
+
+fn process_start_time(pid: u32) -> Option<u64> {
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let ok = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).is_ok();
+        let _ = CloseHandle(h);
+        ok.then_some((u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+    }
+}
+
+struct TaskbarCollector {
+    windows: Vec<(HWND, String, u32)>,
+}
+
+unsafe extern "system" fn enum_taskbars_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    unsafe {
+        let col = &mut *(lparam.0 as *mut TaskbarCollector);
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut buf);
+        if n <= 0 {
+            return BOOL(1);
+        }
+        let class = String::from_utf16_lossy(&buf[..n as usize]);
+        if !is_taskbar_class(&class) {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if runs_windows_explorer(pid) {
+            col.windows.push((hwnd, class, pid));
+        }
+    }
+    BOOL(1)
+}
+
+fn find_explorer_taskbars() -> Vec<(HWND, String, u32)> {
+    let mut col = TaskbarCollector {
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_taskbars_cb),
+            LPARAM(&mut col as *mut TaskbarCollector as isize),
+        );
+    }
+    col.windows
+}
+
+fn restore_autohide_if_recorded(original_autohide: Option<bool>, primary_tray: Option<HWND>) {
+    let Some(was_autohide) = original_autohide else {
+        return;
+    };
+    let Some(hwnd) = primary_tray else {
+        return;
+    };
+    let mut abd = APPBARDATA {
+        cbSize: size_of::<APPBARDATA>() as u32,
+        hWnd: hwnd,
+        lParam: LPARAM((if was_autohide { ABS_AUTOHIDE } else { 0 } | ABS_ALWAYSONTOP) as isize),
+        ..Default::default()
+    };
+    unsafe {
+        SHAppBarMessage(ABM_SETSTATE, &mut abd);
+    }
+}
+
+fn restore_all(state_dir: &Path) {
+    let state = ShellStateFile::load_from(state_dir);
+
+    // 1. Show any recorded windows whose class, PID, and start time still match.
+    if let Some(ref st) = state {
+        for rec in &st.hidden_windows {
+            let hwnd = HWND(rec.handle as *mut _);
+            unsafe {
+                let mut buf = [0u16; 64];
+                let n = GetClassNameW(hwnd, &mut buf);
+                if n <= 0 {
+                    continue;
+                }
+                let class = String::from_utf16_lossy(&buf[..n as usize]);
+                if class != rec.class || !is_taskbar_class(&class) {
+                    continue;
+                }
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == rec.pid
+                    && rec.process_start_time != 0
+                    && process_start_time(pid) == Some(rec.process_start_time)
+                {
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_SHOWWINDOW
+                            | SWP_ASYNCWINDOWPOS
+                            | SWP_NOMOVE
+                            | SWP_NOSIZE
+                            | SWP_NOZORDER
+                            | SWP_NOACTIVATE,
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Sweep all hidden Explorer Shell_TrayWnd / Shell_SecondaryTrayWnd windows.
+    let taskbars = find_explorer_taskbars();
+    let mut primary_tray = None;
+    for &(hwnd, ref class, _) in &taskbars {
+        if class == "Shell_TrayWnd" && primary_tray.is_none() {
+            primary_tray = Some(hwnd);
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_SHOWWINDOW
+                        | SWP_ASYNCWINDOWPOS
+                        | SWP_NOMOVE
+                        | SWP_NOSIZE
+                        | SWP_NOZORDER
+                        | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+
+    // Wait briefly so Explorer finishes processing queued SWP_SHOWWINDOW.
+    for _ in 0..10 {
+        if taskbars
+            .iter()
+            .all(|(h, _, _)| unsafe { IsWindowVisible(*h).as_bool() })
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // 3. Restore original Explorer taskbar auto-hide setting.
+    if let Some(ref st) = state {
+        restore_autohide_if_recorded(st.original_autohide, primary_tray);
+    }
+
+    // 4. Clear pending restore state file.
+    ShellStateFile::clear_in(state_dir);
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    let mut host_pid: Option<u32> = None;
+    let mut ready_event: Option<String> = None;
+    let mut stop_event: Option<String> = None;
+    let mut state_dir: PathBuf = DockConfig::config_dir();
+    let mut restore_only = false;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--restore" => restore_only = true,
+            "--watch" if i + 1 < args.len() => {
+                host_pid = args[i + 1].parse().ok();
+                i += 1;
+            }
+            "--ready-event" if i + 1 < args.len() => {
+                ready_event = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--stop-event" if i + 1 < args.len() => {
+                stop_event = Some(args[i + 1].clone());
+                i += 1;
+            }
+            "--state-dir" if i + 1 < args.len() => {
+                state_dir = PathBuf::from(&args[i + 1]);
+                i += 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    if restore_only {
+        restore_all(&state_dir);
+        return;
+    }
+
+    let (Some(pid), Some(ready_name), Some(stop_name)) = (host_pid, ready_event, stop_event) else {
+        return;
+    };
+
+    unsafe {
+        let Ok(host_handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else {
+            // Host already exited before we could attach — ensure taskbar is restored.
+            restore_all(&state_dir);
+            return;
+        };
+
+        let ready_w = to_wide(&ready_name);
+        let stop_w = to_wide(&stop_name);
+        let Ok(ready_h) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(ready_w.as_ptr())) else {
+            let _ = CloseHandle(host_handle);
+            return;
+        };
+        let Ok(stop_h) = OpenEventW(
+            SYNCHRONIZATION_ACCESS_RIGHTS(0x0010_0000), // SYNCHRONIZE
+            false,
+            PCWSTR(stop_w.as_ptr()),
+        ) else {
+            let _ = CloseHandle(ready_h);
+            let _ = CloseHandle(host_handle);
+            return;
+        };
+
+        // Handshake with host: guard is armed!
+        let _ = SetEvent(ready_h);
+        let _ = CloseHandle(ready_h);
+
+        let handles: [HANDLE; 2] = [stop_h, host_handle];
+        let wait = WaitForMultipleObjects(&handles, false, INFINITE);
+
+        let _ = CloseHandle(stop_h);
+        let _ = CloseHandle(host_handle);
+
+        // Index 0 = stop_event (clean exit); index 1 = host_handle (unexpected death!).
+        if wait != WAIT_OBJECT_0 {
+            // Brief settle pause so Explorer is ready if the host was killed with a session event.
+            std::thread::sleep(Duration::from_millis(120));
+            restore_all(&state_dir);
+        }
+    }
+}
