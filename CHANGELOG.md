@@ -2,6 +2,11 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.3] - 2026-12-30
+
+### Fixed
+- **Missing System Tray Icons & Overflow Chevron on Startup (`crates/dock-win/src/tray_host.rs`, `crates/macos-dock/src/app.rs`):** Moved the startup `TaskbarCreated` broadcast out of blocking `SendMessageTimeoutW` (which ran before the proxy thread entered `GetMessageW` and dropped background apps' `WM_COPYDATA` replies) onto a 350 ms one-shot timer using non-blocking `SendNotifyMessageW(HWND_BROADCAST, ...)`, reliably discovering all background tray icons and showing the `∨` overflow chevron immediately on launch.
+
 ## [0.1.2] - 2026-12-30
 
 ### Added

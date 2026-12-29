@@ -149,6 +149,7 @@ pub struct DockApp {
     settings_btn: Option<RectF>,
 
     // Animation & interaction state
+    started_at: Instant,
     pointer_local: Option<(f32, f32)>,
     pointer_along_rest: Option<f32>,
     pointer_in_dock: bool,
@@ -298,6 +299,7 @@ impl DockApp {
             network_btn: None,
             clock_rect: None,
             settings_btn: None,
+            started_at: Instant::now(),
             pointer_local: None,
             pointer_along_rest: None,
             pointer_in_dock: false,
@@ -1906,10 +1908,17 @@ unsafe extern "system" fn dock_wndproc(
     lparam: LPARAM,
 ) -> LRESULT {
     // Check registered TaskbarCreated broadcast (Explorer restarted).
+    // Ignore our own initial TrayHost startup broadcast during the first 3 seconds.
     let is_taskbar_created = APP_CELL.with(|cell| {
         cell.try_borrow()
             .ok()
-            .and_then(|g| g.as_ref().map(|a| a.taskbar_created_msg != 0 && msg == a.taskbar_created_msg))
+            .and_then(|g| {
+                g.as_ref().map(|a| {
+                    a.taskbar_created_msg != 0
+                        && msg == a.taskbar_created_msg
+                        && a.started_at.elapsed() >= Duration::from_secs(3)
+                })
+            })
             .unwrap_or(false)
     });
     if is_taskbar_created {

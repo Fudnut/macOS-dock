@@ -33,8 +33,8 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
 
 Download the latest release from [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) (or build installers locally with `.\packaging\build-release.ps1`):
 
-- **Windows Installer (`macOS-dock-0.1.2-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
-- **Portable ZIP (`macOS-dock-0.1.2-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
+- **Windows Installer (`macOS-dock-0.1.3-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
+- **Portable ZIP (`macOS-dock-0.1.3-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
 
 > **SmartScreen note:** Because release binaries are not yet Authenticode code-signed, Windows SmartScreen may show *"Windows protected your PC"* on first run — click **More info → Run anyway** (or verify against `SHA256SUMS.txt`).
 
@@ -42,6 +42,7 @@ Download the latest release from [GitHub Releases](https://github.com/Fudnut/mac
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
+- **v0.1.3** — Fixed missing system tray icons & overflow dropdown (`∨`) on startup by switching `TrayHost`'s `TaskbarCreated` broadcast to a non-blocking `SendNotifyMessageW` fired after the proxy message loop is running.
 - **v0.1.2** — Fixed cross-process click-through (`SetWindowRgn` + `SW_HIDE` when auto-hidden) so browser tabs (`×`) and window `— ☐ ×` buttons are never blocked; replaced the text tray overflow submenu with a clickable Direct2D **icon grid popup** (left-click to open, right-click for native menu); fixed DPI scaling, truncated labels, and black trackbar backgrounds in the Settings window.
 - **v0.1.1** — Fixed missing Windows 11 Search input field when Explorer's taskbar is hidden by switching `SearchboxTaskbarMode` (`≥ 2 → 1`) with crash-safe backup and restore in `macos-dock-guard.exe`.
 - **v0.1.0** — Initial Windows 11 release: 4-edge Liquid Glass dock, per-visual GPU 60 fps fisheye wave magnification, real System Tray proxy, DWM hover previews, crash-safe taskbar guard, WiX v5 `.msi` installer, and portable `.zip` packager.
@@ -58,7 +59,7 @@ cargo build --release --workspace
 .\target\release\macos-dock.exe
 
 # Optional: build MSI installer & portable ZIP into dist\ (requires WiX Toolset v5 + WixToolset.UI.wixext)
-.\packaging\build-release.ps1 -Version 0.1.2
+.\packaging\build-release.ps1 -Version 0.1.3
 ```
 
 ### Useful Command-Line Flags

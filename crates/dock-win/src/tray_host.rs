@@ -22,10 +22,10 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW,
     DestroyWindow, DispatchMessageW, GetMessageW, GetPropW, GetWindowThreadProcessId, HICON,
-    HWND_BROADCAST, HWND_TOPMOST, IsWindow, MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetTimer, SetWindowPos,
-    TranslateMessage, WM_COPYDATA, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    HWND_BROADCAST, HWND_TOPMOST, IsWindow, KillTimer, MSG, MSGFLT_ALLOW, PostMessageW,
+    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetTimer,
+    SetWindowPos, TranslateMessage, WM_COPYDATA, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -202,6 +202,28 @@ thread_local! {
 
 const TIMER_SWEEP: usize = 1;
 const TIMER_ZORDER: usize = 2;
+const TIMER_INITIAL_BROADCAST: usize = 3;
+
+unsafe fn broadcast_taskbar_created(proxy_hwnd: HWND) {
+    unsafe {
+        // Ensure our proxy Shell_TrayWnd is first in Z-order before apps call FindWindowW("Shell_TrayWnd").
+        let _ = SetWindowPos(
+            proxy_hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+        let tc_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        if tc_msg != 0 {
+            // Non-blocking broadcast so this proxy thread stays responsive inside GetMessageW
+            // to immediately accept every app's Shell_NotifyIconW(NIM_ADD) WM_COPYDATA!
+            let _ = SendNotifyMessageW(HWND_BROADCAST, tc_msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
 
 unsafe extern "system" fn tray_proxy_wndproc(
     hwnd: HWND,
@@ -274,6 +296,11 @@ unsafe extern "system" fn tray_proxy_wndproc(
                         0,
                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
                     );
+                }
+            } else if wparam.0 == TIMER_INITIAL_BROADCAST {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), TIMER_INITIAL_BROADCAST);
+                    broadcast_taskbar_created(hwnd);
                 }
             }
             LRESULT(0)
@@ -372,21 +399,8 @@ impl TrayHost {
 
                     let _ = SetTimer(Some(hwnd), TIMER_SWEEP, 5000, None);
                     let _ = SetTimer(Some(hwnd), TIMER_ZORDER, 2000, None);
-
-                    // Broadcast TaskbarCreated once so already-running tray apps re-register their icons!
-                    let tc_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
-                    if tc_msg != 0 {
-                        let mut ignored = 0usize;
-                        let _ = SendMessageTimeoutW(
-                            HWND_BROADCAST,
-                            tc_msg,
-                            WPARAM(0),
-                            LPARAM(0),
-                            SMTO_ABORTIFHUNG,
-                            1500,
-                            Some(&mut ignored),
-                        );
-                    }
+                    // Fire non-blocking TaskbarCreated once we are actively pumping GetMessageW!
+                    let _ = SetTimer(Some(hwnd), TIMER_INITIAL_BROADCAST, 350, None);
 
                     let mut msg = MSG::default();
                     while run_bg.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
