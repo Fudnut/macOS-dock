@@ -2,7 +2,7 @@
 
 A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 11 taskbar replacement.
 
-![macOS Dock for Windows 11 — Liquid Glass & 1.80× Fisheye Wave Magnification](docs/mac-BAR.png)
+![macOS Dock for Windows 11 — Liquid Glass and 1.80× Fisheye Wave Magnification, shown as a cursor sweeps left to right across the dock](docs/dock-preview.gif)
 
 ## Key Features
 
