@@ -1,16 +1,14 @@
-//! Launching apps, focusing/minimizing/closing windows, opening Shell folders, and triggering Windows 11 shell shortcuts.
+//! Launching apps, focusing/minimizing/closing windows, opening Shell folders, and opening local Windows 11 shell panels.
 
 use std::ffi::c_void;
 use std::path::Path;
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use dock_core::model::{LaunchTarget, Place};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CLSCTX_LOCAL_SERVER, CoCreateInstance, IServiceProvider};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY, VK_A,
-    VK_LWIN, VK_N, VK_S,
-};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow,
@@ -20,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SwitchToThisWindow, WM_CLOSE, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
+use windows_core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, interface};
 
 use crate::icons::dirs_downloads;
 use crate::to_wide;
@@ -245,52 +244,82 @@ pub fn open_task_manager() {
     }
 }
 
-fn send_key_chord(keys: &[VIRTUAL_KEY]) {
-    let mut inputs = Vec::with_capacity(keys.len() * 2);
-    for &vk in keys {
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    ..Default::default()
-                },
-            },
-        });
+// The dock does not take focus. Keyboard shortcuts would go to whichever
+// window owns input, including a full-screen Remote Desktop client.
+// Ask the shell in this session instead. Never fall back to simulated keys.
+fn open_shell_panel(uri: PCWSTR) -> bool {
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            uri,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        log::warn!("Could not open local shell panel (ShellExecute code {code})");
     }
-    for &vk in keys.iter().rev() {
-        inputs.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    ..Default::default()
-                },
-            },
-        });
-    }
+    code > 32
+}
+
+// Windows 11's Start button service. Only the first method is needed.
+// ABI reference: ExplorerPatcher, TwinUIPatches.cpp, IImmersiveLauncher.
+#[interface("d8d60399-a0f1-f987-5551-321fd1b49864")]
+unsafe trait IImmersiveLauncher: IUnknown {
+    fn show_start_view(&self, method: u32, flags: u32) -> HRESULT;
+}
+
+fn show_start() -> windows_core::Result<()> {
+    const IMMERSIVE_SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
+    const LAUNCHER: GUID = GUID::from_u128(0x6f86e01c_c649_4d61_be23_f1322ddeca9d);
+    const START_BUTTON: u32 = 11;
     unsafe {
-        SendInput(&inputs, size_of::<INPUT>() as i32);
+        let shell: IServiceProvider = CoCreateInstance(&IMMERSIVE_SHELL, None, CLSCTX_LOCAL_SERVER)?;
+        let launcher: IImmersiveLauncher = shell.QueryService(&LAUNCHER)?;
+        launcher.show_start_view(START_BUTTON, 0).ok()
     }
 }
 
-/// Triggers the Windows 11 Start menu (`Win`).
 pub fn trigger_start_menu() {
-    send_key_chord(&[VK_LWIN]);
+    if let Err(error) = show_start() {
+        log::warn!("Could not open local Start menu: {}", error.code());
+    }
 }
 
-/// Triggers Windows 11 Search (`Win + S`).
 pub fn trigger_search() {
-    send_key_chord(&[VK_LWIN, VK_S]);
+    open_shell_panel(w!("ms-search:"));
 }
 
-/// Triggers Windows 11 Quick Settings (`Win + A` — Wi-Fi, Bluetooth, Volume, Brightness).
 pub fn trigger_quick_settings() {
-    send_key_chord(&[VK_LWIN, VK_A]);
+    let previous = unsafe { GetForegroundWindow() }.0 as isize;
+    // The trailing slash selects Quick Settings.
+    if !open_shell_panel(w!("ms-actioncenter:controlcenter/")) {
+        return;
+    }
+
+    // ShellHost can show the panel asynchronously while RDP keeps focus.
+    // Wait off the UI thread and stop if the user switches windows.
+    std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < deadline {
+            let panel = crate::windows_enum::quick_settings_window();
+            if unsafe { GetForegroundWindow() }.0 as isize != previous {
+                return;
+            }
+            if let Some(panel) = panel {
+                if !unsafe { SetForegroundWindow(panel) }.as_bool() {
+                    log::debug!("Windows declined focus for Quick Settings");
+                }
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    });
 }
 
-/// Triggers Windows 11 Notification Center & Calendar (`Win + N`).
 pub fn trigger_notifications_calendar() {
-    send_key_chord(&[VK_LWIN, VK_N]);
+    open_shell_panel(w!("ms-actioncenter:"));
 }

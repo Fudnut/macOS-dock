@@ -21,7 +21,8 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
 - **Full System Tray, Clickable Icon-Grid Overflow & Controls**
   - The `Shell_TrayWnd` proxy displays background tray apps and forwards supported, validated messages to the Windows copy of Explorer.
   - Clicking the tray overflow chevron (`∨`) opens a rounded Direct2D **icon grid popup** with live app tooltips: **left-click** to open, **double-click** for default action, **right-click** for the app's native context menu.
-  - Live Core Audio Volume/Mute indicator (**scroll wheel** adjusts volume, middle-click mutes, left-click opens Quick Settings `Win+A`), Network status, live Clock & Date (`Win+N`), Start (`Win`), Search (`Win+S`), Downloads, and live empty/full Recycle Bin.
+  - Click Speaker or Network for Quick Settings, or Clock & Date for notifications and the calendar. These panels, Start and Search open on the local PC even when Remote Desktop has focus.
+  - Live volume and mute indicator (**scroll wheel** adjusts volume, middle-click mutes), Network status, Downloads, and live empty/full Recycle Bin.
 - **Live DWM Window Hover Previews & DPI-Aware Settings**
   - Hardware-composited live window thumbnails (`DwmRegisterThumbnail`) with click-to-focus and close (`×`).
   - Native DPI-scaled Settings window with instant live updates for edge, style, magnification, icon size, edge gap, corner radius, auto-hide, fullscreen hide, and startup.

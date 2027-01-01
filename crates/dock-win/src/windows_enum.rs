@@ -13,12 +13,12 @@ use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    EnumWindows, FindWindowW, GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
     GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     IsZoomed, WS_CAPTION, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_THICKFRAME,
 };
-use windows::core::{BOOL, PWSTR};
+use windows::core::{BOOL, PWSTR, w};
 
 const EXPLORER_ID: &str = "Microsoft.Windows.Explorer";
 
@@ -91,6 +91,23 @@ fn is_cloaked(hwnd: HWND) -> bool {
         .is_ok()
             && cloaked != 0
     }
+}
+
+/// Only transfer focus to the visible Windows panel owned by the system ShellHost.
+pub(crate) fn quick_settings_window() -> Option<HWND> {
+    let mut pid = 0;
+    let panel = unsafe {
+        let hwnd = FindWindowW(w!("ControlCenterWindow"), None).ok()?;
+        if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
+            return None;
+        }
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        hwnd
+    };
+    let path = process_exe_and_aumid(pid).0?;
+    let host = crate::system_file("ShellHost.exe")?;
+    path.eq_ignore_ascii_case(&host.to_string_lossy())
+        .then_some(panel)
 }
 
 fn window_class(hwnd: HWND) -> String {
