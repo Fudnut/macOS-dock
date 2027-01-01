@@ -2,6 +2,11 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.11] - 2027-01-01
+
+### Fixed
+- Speaker and Network now open Quick Settings on the local PC when Remote Desktop has focus. Start, Search and Calendar also open locally. No changes to Remote Desktop settings are needed.
+
 ## [0.1.10] - 2027-01-01
 
 ### Added
