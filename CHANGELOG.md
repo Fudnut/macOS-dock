@@ -2,6 +2,11 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.10] - 2027-01-01
+
+### Added
+- Right-click a dock app to open pinned or recent files and run tasks from its Windows Jump List. The usual dock commands remain available below the list.
+
 ## [0.1.9] - 2026-12-30
 
 ### Fixed
