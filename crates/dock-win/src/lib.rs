@@ -3,6 +3,7 @@
 pub mod actions;
 pub mod appbar;
 pub mod icons;
+pub mod jump_list;
 pub mod monitors;
 pub mod pins;
 pub mod preview;

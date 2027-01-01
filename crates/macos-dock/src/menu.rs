@@ -81,6 +81,19 @@ pub fn show_app_menu(
     screen_y: i32,
 ) -> Option<AppMenuAction> {
     let menu = unsafe { CreatePopupMenu().ok()? };
+    const FIRST_JUMP: usize = 100;
+    let jumps = dock_win::jump_list::entries(app);
+    let mut group = None;
+    for (i, entry) in jumps.iter().enumerate() {
+        if group != Some(&entry.group) {
+            append_str(menu, MF_STRING | MF_GRAYED, 0, &menu_label(&entry.group));
+            group = Some(&entry.group);
+        }
+        append_str(menu, MF_STRING, FIRST_JUMP + i, &menu_label(&entry.label));
+    }
+    if !jumps.is_empty() {
+        append_sep(menu);
+    }
     append_str(menu, MF_STRING | MF_DISABLED | MF_GRAYED, 0, &app.name);
     append_sep(menu);
 
@@ -133,8 +146,30 @@ pub fn show_app_menu(
         5 => Some(AppMenuAction::MoveLater),
         6 => Some(AppMenuAction::OpenFileLocation),
         7 => Some(AppMenuAction::CloseAll),
+        cmd if cmd as usize >= FIRST_JUMP => {
+            if let Some(entry) = jumps.get(cmd as usize - FIRST_JUMP)
+                && let Err(error) = entry.invoke(hwnd)
+            {
+                log::warn!("Could not open Jump List entry: {}", error.code());
+            }
+            None
+        }
         _ => None,
     }
+}
+
+fn menu_label(text: &str) -> String {
+    let mut label: String = text.chars().take(56).collect();
+    if label.len() < text.len() {
+        label.push('…');
+    }
+    label.replace(['\t', '\r', '\n'], " ").replace('&', "&&")
+}
+
+#[test]
+fn jump_labels_are_literal_and_bounded() {
+    assert_eq!(menu_label("A&B\tfile"), "A&&B file");
+    assert_eq!(menu_label(&"界".repeat(57)), "界".repeat(56) + "…");
 }
 
 /// Shows the right-click Dock menu (Screen Edge Top/Bottom/Left/Right, Style, Settings, Quit).
