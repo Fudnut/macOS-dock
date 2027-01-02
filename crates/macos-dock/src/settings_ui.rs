@@ -79,7 +79,6 @@ struct SettingsWindowState {
     config: DockConfig,
     font: HFONT,
     bold_font: HFONT,
-    bg_brush: HBRUSH,
     lbl_icon: HWND,
     lbl_gap: HWND,
     lbl_radius: HWND,
@@ -90,8 +89,9 @@ struct SettingsWindowState {
 
 thread_local! {
     static SETTINGS_STATE: RefCell<Option<SettingsWindowState>> = const { RefCell::new(None) };
-    // Brush initialized BEFORE CreateWindowExW so initial WM_CTLCOLORSTATIC/BTN calls never return NULL (black)!
-    static ACTIVE_BG_BRUSH: RefCell<Option<HBRUSH>> = const { RefCell::new(None) };
+    // SAFETY: The call takes only a color. The window class keeps the brush for the life of the
+    // process, so nothing deletes it.
+    static BG_BRUSH: HBRUSH = unsafe { CreateSolidBrush(BG_COLOR) };
 }
 
 pub fn take_updated_config() -> Option<DockConfig> {
@@ -136,12 +136,7 @@ unsafe fn set_ctrl_font(ctrl: HWND, font: HFONT) {
 }
 
 fn current_bg_brush() -> LRESULT {
-    ACTIVE_BG_BRUSH.with(|b| {
-        b.try_borrow()
-            .ok()
-            .and_then(|g| g.map(|h| LRESULT(h.0 as isize)))
-            .unwrap_or(LRESULT(0))
-    })
+    BG_BRUSH.with(|b| LRESULT(b.0 as isize))
 }
 
 fn slider_pos(slider: HWND) -> f32 {
@@ -237,18 +232,12 @@ fn on_slider_scroll() {
 }
 
 fn on_destroy() {
-    ACTIVE_BG_BRUSH.with(|b| {
-        *b.borrow_mut() = None;
-    });
     SETTINGS_STATE.with(|s| {
         if let Some(st) = s.borrow_mut().take() {
-            // SAFETY: `take` removed the state, so each of the three GDI objects is deleted only
-            // once. The window class still names the deleted `bg_brush`, but Windows checks a GDI
-            // handle on each use, so a later erase cannot reach freed memory.
+            // SAFETY: `take` removed the state, so each font is deleted only once.
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(st.font.0));
                 let _ = DeleteObject(HGDIOBJ(st.bold_font.0));
-                let _ = DeleteObject(HGDIOBJ(st.bg_brush.0));
             }
         }
     });
@@ -637,7 +626,6 @@ fn create_ui_font(height: i32, weight: i32) -> HFONT {
 
 fn create_settings_window(
     hinst: HMODULE,
-    bg_brush: HBRUSH,
     mon: Option<MonitorInfo>,
     scale: f32,
 ) -> windows::core::Result<HWND> {
@@ -649,7 +637,7 @@ fn create_settings_window(
             lpfnWndProc: Some(settings_wndproc),
             hInstance: hinst.into(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            hbrBackground: bg_brush,
+            hbrBackground: BG_BRUSH.with(|b| *b),
             lpszClassName: w!("MacosDockSettingsWindow"),
             ..Default::default()
         };
@@ -719,9 +707,8 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
     let mon = primary_monitor();
     let scale = mon.as_ref().map(|m| m.scale()).unwrap_or(1.0).max(1.0);
 
-    // SAFETY: `icc` and `dark` are live locals, each passed with its true size. If the window
-    // creation fails, `bg_brush` is deleted once and removed from `ACTIVE_BG_BRUSH`. If not,
-    // `SETTINGS_STATE` takes the brush and both fonts, and `on_destroy` deletes them.
+    // SAFETY: `icc` and `dark` are live locals, each passed with its true size.
+    // `SETTINGS_STATE` takes both fonts, and `on_destroy` deletes them.
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
@@ -730,17 +717,7 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
         let _ = InitCommonControlsEx(&icc);
 
         let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let bg_brush = CreateSolidBrush(BG_COLOR);
-        // Store brush BEFORE CreateWindowExW so every initial WM_CTLCOLORSTATIC returns a valid brush!
-        ACTIVE_BG_BRUSH.with(|b| {
-            *b.borrow_mut() = Some(bg_brush);
-        });
-
-        let Ok(hwnd) = create_settings_window(hinst, bg_brush, mon, scale) else {
-            ACTIVE_BG_BRUSH.with(|b| {
-                *b.borrow_mut() = None;
-            });
-            let _ = DeleteObject(HGDIOBJ(bg_brush.0));
+        let Ok(hwnd) = create_settings_window(hinst, mon, scale) else {
             return;
         };
 
@@ -780,7 +757,6 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
                 config: config.clone(),
                 font,
                 bold_font,
-                bg_brush,
                 lbl_icon,
                 lbl_gap,
                 lbl_radius,
