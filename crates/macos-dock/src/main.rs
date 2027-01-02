@@ -77,9 +77,14 @@ fn main() {
     }
 
     // Enforce single running instance.
+    // SAFETY: The name is a static NUL-terminated string, and the security attributes are `None`,
+    // so Windows uses the defaults.
     let mutex = unsafe { CreateMutexW(None, true, w!("Local\\MacosDockSingleInstance")) };
     if let Ok(h) = mutex {
+        // SAFETY: `GetLastError` takes no arguments and reads only the error value of this thread.
         if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            // SAFETY: `h` is the handle that `CreateMutexW` returned above. This path returns at
+            // once, so the close at the end does not run.
             unsafe {
                 let _ = CloseHandle(h);
             }
@@ -90,6 +95,8 @@ fn main() {
             log::error!("macOS-dock exited with error: {e:?}");
             emergency_restore_all(&DockConfig::config_dir());
         }
+        // SAFETY: `h` is still open, because the early return above is the only other close.
+        // Nothing uses it after this.
         unsafe {
             let _ = CloseHandle(h);
         }

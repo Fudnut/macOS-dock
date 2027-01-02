@@ -557,6 +557,8 @@ impl DockRenderer {
         radius: f32,
         shimmer: bool,
     ) -> Result<Self> {
+        // SAFETY: `hwnd` is the window that the caller created for this renderer. `enable` is the
+        // `BOOL` that `DWMWA_USE_HOSTBACKDROPBRUSH` requires, and it is passed with its size.
         unsafe {
             let enable = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
@@ -567,6 +569,8 @@ impl DockRenderer {
             );
         }
 
+        // SAFETY: The options structure is passed by value with its true `dwSize`. `_dispatcher`
+        // keeps the returned controller alive as long as the renderer.
         let dispatcher = unsafe {
             CreateDispatcherQueueController(DispatcherQueueOptions {
                 dwSize: size_of::<DispatcherQueueOptions>() as u32,
@@ -578,13 +582,21 @@ impl DockRenderer {
 
         let compositor = Compositor::new().context("Compositor::new")?;
         let desktop_interop: ICompositorDesktopInterop = compositor.cast()?;
+        // SAFETY: `hwnd` is the window that the caller created for this renderer, and it is passed
+        // by value. `_target` keeps the returned target alive as long as the renderer.
         let target = unsafe { desktop_interop.CreateDesktopWindowTarget(hwnd, true)? };
 
         let d3d = create_d3d11_device()?;
         let dxgi: IDXGIDevice = d3d.cast()?;
+        // SAFETY: `dxgi` is a live interface of the Direct3D device created above, which has the
+        // BGRA support that Direct2D needs. The `None` properties are optional.
         let d2d = unsafe { D2D1CreateDevice(&dxgi, None)? };
         let comp_interop: ICompositorInterop = compositor.cast()?;
+        // SAFETY: `d2d` is a live Direct2D device, which is a type of rendering device that this
+        // call accepts. `graphics` holds its own reference.
         let graphics = unsafe { comp_interop.CreateGraphicsDevice(&d2d)? };
+        // SAFETY: The type of `dwrite` selects the IID, so the returned pointer has the type of its
+        // wrapper.
         let dwrite: IDWriteFactory = unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)? };
 
         let root = compositor.CreateContainerVisual()?;
@@ -700,6 +712,8 @@ impl DockRenderer {
         children.Remove(&self.middle_glass.root)?;
         children.Remove(&self.right_glass.root)?;
 
+        // SAFETY: `self.hwnd` is the window that the caller created for this renderer. `enable` is
+        // the `BOOL` that `DWMWA_USE_HOSTBACKDROPBRUSH` requires, and it is passed with its size.
         unsafe {
             let enable = BOOL::from(true);
             let _ = DwmSetWindowAttribute(
@@ -746,6 +760,9 @@ impl DockRenderer {
         )?;
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
+        // SAFETY: `graphics` is made from a Direct2D device, so `BeginDraw` can return an
+        // `ID2D1DeviceContext`. `offset` is a live local. The closure catches each drawing error,
+        // so `EndDraw` always follows `BeginDraw`.
         unsafe {
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0, 96.0);
@@ -858,6 +875,9 @@ impl DockRenderer {
         } else {
             d2d_rgba(1.0, 1.0, 1.0, 0.16)
         };
+        // SAFETY: `graphics` is made from a Direct2D device, so `BeginDraw` can return an
+        // `ID2D1DeviceContext`. `offset` is a live local. The closure catches the brush errors, so
+        // `EndDraw` always follows, and the glyph helpers draw only before it.
         unsafe {
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0, 96.0);
@@ -944,6 +964,9 @@ impl DockRenderer {
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
 
+        // SAFETY: `graphics` is made from a Direct2D device, so `BeginDraw` can return an
+        // `ID2D1DeviceContext`. `offset` is a live local. `draw_right_controls` returns its errors
+        // as a value, so `EndDraw` always follows `BeginDraw`.
         unsafe {
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0, 96.0);
@@ -1008,11 +1031,14 @@ impl DockRenderer {
         let s = f.scale;
         let wtext: Vec<u16> = key.text.encode_utf16().collect();
         let fmt = create_text_format(&self.dwrite, 12.0 * s, true)?;
+        // SAFETY: `wtext` is passed as a slice with its length, and the layout copies the text.
+        // `fmt` is a live format object.
         let layout = unsafe {
             self.dwrite
                 .CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)?
         };
         let mut metrics = DWRITE_TEXT_METRICS::default();
+        // SAFETY: `metrics` is a live local of the structure type that `GetMetrics` fills.
         unsafe { layout.GetMetrics(&mut metrics)? };
 
         let pad_x = 12.0 * s;
@@ -1032,6 +1058,9 @@ impl DockRenderer {
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
 
+        // SAFETY: `graphics` is made from a Direct2D device, so `BeginDraw` can return an
+        // `ID2D1DeviceContext`. `offset` is a live local. `draw_caption_pill` returns its errors as
+        // a value, so `EndDraw` always follows `BeginDraw`.
         unsafe {
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0, 96.0);
@@ -1333,6 +1362,8 @@ fn create_d3d11_device() -> Result<ID3D11Device> {
     // Prefer Hardware GPU for instant icon/panel surface uploads, fallback to WARP if unavailable.
     for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
         let mut device = None;
+        // SAFETY: `device` is a live local for the one result that is requested. The null software
+        // module is correct, because neither driver type is the software type.
         let hr = unsafe {
             D3D11CreateDevice(
                 None,
@@ -1365,6 +1396,8 @@ fn draw_right_controls(
     let s = f.scale;
     let [ink_b, muted_b, hov_b] = right_panel_brushes(dc, f.light_theme)?;
     draw_tray_icons(dc, f.tray_icons, rb, right_hover, s, &hov_b)?;
+    // SAFETY: `update_right_panel` calls this between `BeginDraw` and `EndDraw` of `dc`, as the
+    // glyph helpers require. All brushes come from the same `dc`.
     unsafe {
         if let Some(rc) = f.tray_overflow_btn {
             let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
@@ -1434,6 +1467,7 @@ fn right_panel_brushes(
     } else {
         d2d_rgba(1.0, 1.0, 1.0, 0.16)
     };
+    // SAFETY: The three colors are live locals, and Direct2D copies each color into its new brush.
     unsafe {
         let ink_b = dc.CreateSolidColorBrush(&ink, None)?;
         let muted_b = dc.CreateSolidColorBrush(&ink_muted, None)?;
@@ -1450,6 +1484,8 @@ fn draw_tray_icons(
     s: f32,
     hov_b: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
 ) -> Result<()> {
+    // SAFETY: `update_right_panel` keeps `dc` between `BeginDraw` and `EndDraw` during this call,
+    // as both helpers require. `hov_b` comes from the same `dc`.
     unsafe {
         for (i, (rc, entry)) in tray_icons.iter().enumerate() {
             let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
@@ -1493,6 +1529,8 @@ fn draw_caption_pill(
     } else {
         d2d_rgba(0.97, 0.98, 1.0, 0.98)
     };
+    // SAFETY: `redraw_caption` keeps `dc` between `BeginDraw` and `EndDraw` during this call. `rr`
+    // and the colors are live locals, and `wtext` is passed as a slice with its length.
     unsafe {
         let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
         let rim = dc.CreateSolidColorBrush(&rim_col, None)?;
@@ -1537,6 +1575,8 @@ unsafe fn draw_round_rect(
         radiusX: r,
         radiusY: r,
     };
+    // SAFETY: The caller keeps `dc` drawing and passes a brush from the same `dc`. `rr` is a live
+    // local.
     unsafe {
         dc.FillRoundedRectangle(&rr, brush);
     }
@@ -1558,6 +1598,9 @@ unsafe fn draw_bitmap(
         bitmapOptions: D2D1_BITMAP_OPTIONS_NONE,
         ..Default::default()
     };
+    // SAFETY: `hbitmap_to_bgra` is the only code that builds an `IconBitmap`, and its `bgra` holds
+    // `width * height * 4` bytes. Direct2D reads exactly `height` rows of `width * 4` bytes and
+    // copies them. The caller keeps `dc` drawing.
     unsafe {
         let d2d_bmp = dc.CreateBitmap(
             D2D_SIZE_U {
@@ -1608,6 +1651,8 @@ unsafe fn draw_windows_logo(
             radiusX: cr,
             radiusY: cr,
         };
+        // SAFETY: `update_left_panel` keeps `dc` drawing and passes a brush from the same `dc`.
+        // `rr` is a live local of this loop pass.
         unsafe {
             dc.FillRoundedRectangle(&rr, brush);
         }
@@ -1623,6 +1668,8 @@ unsafe fn draw_search_glyph(
     let cx = rc.center_x() - 1.5 * s;
     let cy = rc.center_y() - 1.5 * s;
     let r = 5.5 * s;
+    // SAFETY: `update_left_panel` keeps `dc` drawing and passes a brush from the same `dc`. The
+    // ellipse lives until `DrawEllipse` returns.
     unsafe {
         dc.DrawEllipse(
             &D2D1_ELLIPSE {
@@ -1655,6 +1702,8 @@ unsafe fn draw_chevron_glyph(
     let cy = rc.center_y();
     let d = 3.5 * s;
     let dir = if edge == DockEdge::Top { 1.0 } else { -1.0 };
+    // SAFETY: `draw_right_controls` keeps `dc` drawing and passes a brush from the same `dc`. Both
+    // lines take their points by value.
     unsafe {
         dc.DrawLine(
             v2(cx - d, cy - dir * d * 0.5),
@@ -1689,6 +1738,8 @@ unsafe fn draw_volume_glyph(
         right: cx - 3.5 * s,
         bottom: cy + 3.0 * s,
     };
+    // SAFETY: `draw_right_controls` keeps `dc` drawing and passes a brush from the same `dc`.
+    // `body` is a live local, and the lines take their points by value.
     unsafe {
         dc.FillRectangle(&body, brush);
         dc.DrawLine(
@@ -1759,6 +1810,8 @@ unsafe fn draw_network_glyph(
     let cx = rc.center_x();
     let cy = rc.center_y();
     let b = if online { ink } else { muted };
+    // SAFETY: `draw_right_controls` keeps `dc` drawing, and both brushes come from the same `dc`.
+    // `bar` is a live local of each loop pass.
     unsafe {
         for (i, h) in [4.0 * s, 7.5 * s, 11.0 * s].into_iter().enumerate() {
             let x = cx - 5.5 * s + i as f32 * 4.5 * s;
@@ -1796,6 +1849,8 @@ unsafe fn draw_gear_glyph(
     let cy = rc.center_y();
     let r_out = 5.2 * s;
     let r_in = 2.4 * s;
+    // SAFETY: `draw_right_controls` keeps `dc` drawing and passes a brush from the same `dc`. The
+    // ellipse lives until `DrawEllipse` returns, and the lines take their points by value.
     unsafe {
         dc.DrawEllipse(
             &D2D1_ELLIPSE {
@@ -1853,6 +1908,8 @@ unsafe fn draw_clock(
         right: rc.right(),
         bottom: rc.bottom() - 2.0 * s,
     };
+    // SAFETY: `draw_right_controls` keeps `dc` drawing, and both brushes come from the same `dc`.
+    // `tw` and `dw` are passed as slices with their lengths, and both rectangles are live locals.
     unsafe {
         dc.DrawText(
             &tw,
@@ -1880,6 +1937,8 @@ fn create_text_format(dwrite: &IDWriteFactory, size: f32, bold: bool) -> Result<
     } else {
         DWRITE_FONT_WEIGHT_MEDIUM
     };
+    // SAFETY: The font and locale names are static NUL-terminated strings. `fmt` is a new format
+    // object that holds its own reference.
     unsafe {
         let fmt = dwrite
             .CreateTextFormat(
@@ -1918,6 +1977,8 @@ mod tests {
 
     #[test]
     fn composition_liquid_glass_renders_all_four_edges_on_hidden_window() -> Result<()> {
+        // SAFETY: The class and window names are static strings, and `STATIC` is a system class.
+        // The `None` parameters are optional.
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP,
@@ -1937,6 +1998,9 @@ mod tests {
         struct Guard(HWND);
         impl Drop for Guard {
             fn drop(&mut self) {
+                // SAFETY: The test created this window on the same thread, and `Guard` is its only
+                // owner, so it is destroyed once. `renderer` is declared after `_guard`, so it is
+                // dropped first.
                 unsafe {
                     let _ = DestroyWindow(self.0);
                 }

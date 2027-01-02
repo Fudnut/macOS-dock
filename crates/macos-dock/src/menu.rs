@@ -48,18 +48,24 @@ fn append_str(
     label: &str,
 ) {
     let wide = to_wide(label);
+    // SAFETY: `wide` is NUL-terminated and outlives the call, and Windows copies the text into the
+    // menu. All callers pass `MF_STRING` or `MF_POPUP` flags, so the pointer is read as a string.
     unsafe {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
     }
 }
 
 fn append_sep(menu: HMENU) {
+    // SAFETY: A separator has no text, so Windows ignores the null string pointer. `menu` is passed
+    // by value.
     unsafe {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
 }
 
 fn track_menu(hwnd: HWND, menu: HMENU, screen_x: i32, screen_y: i32) -> u32 {
+    // SAFETY: Both callers create `menu` for this call and do not use it afterward, so it is
+    // destroyed once, after `TrackPopupMenuEx` returned. The `None` parameters are optional.
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
@@ -85,6 +91,8 @@ pub fn show_app_menu(
     screen_x: i32,
     screen_y: i32,
 ) -> Option<AppMenuAction> {
+    // SAFETY: The call takes no arguments. `track_menu` destroys the new menu at the end of this
+    // function.
     let menu = unsafe { CreatePopupMenu().ok()? };
     const FIRST_JUMP: usize = 100;
     let jumps = dock_win::jump_list::entries(app);
@@ -184,9 +192,17 @@ pub fn show_dock_menu(
     screen_x: i32,
     screen_y: i32,
 ) -> Option<DockMenuAction> {
+    // SAFETY: The call takes no arguments. `track_menu` destroys the new menu, with its submenus,
+    // at the end of this function.
     let menu = unsafe { CreatePopupMenu().ok()? };
+    // SAFETY: The call takes no arguments. The new menu becomes a submenu of `menu` below, which
+    // then owns it.
     let edge_sub = unsafe { CreatePopupMenu().ok()? };
+    // SAFETY: The call takes no arguments. `menu` owns the new menu after the "Dock Style" item is
+    // added.
     let style_sub = unsafe { CreatePopupMenu().ok()? };
+    // SAFETY: The call takes no arguments. `menu` owns the new menu after the "Magnification" item
+    // is added.
     let mag_sub = unsafe { CreatePopupMenu().ok()? };
 
     for (id, edge) in [

@@ -108,6 +108,8 @@ fn create_text_format(
     } else {
         DWRITE_FONT_WEIGHT_NORMAL
     };
+    // SAFETY: The font and locale names are static NUL-terminated strings. `fmt` is a new format
+    // object that holds its own reference.
     unsafe {
         let fmt = dwrite.CreateTextFormat(
             w!("Segoe UI"),
@@ -138,6 +140,9 @@ fn draw_icon_bitmap(
         dpiX: 96.0,
         dpiY: 96.0,
     };
+    // SAFETY: `hbitmap_to_bgra` is the only code that builds an `IconBitmap`, and its `bgra` holds
+    // `width * height * 4` bytes. Direct2D reads exactly `height` rows of `width * 4` bytes and
+    // copies them. `props` and `dest` are live locals.
     unsafe {
         let d2d_bmp = rt.CreateBitmap(
             D2D_SIZE_U {
@@ -182,6 +187,8 @@ fn create_render_target(
         },
         presentOptions: D2D1_PRESENT_OPTIONS_NONE,
     };
+    // SAFETY: `rt_props` and `hwnd_props` are live locals for the call. `hwnd` is the popup that is
+    // processing `WM_PAINT`.
     unsafe { factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }.ok()
 }
 
@@ -244,6 +251,8 @@ fn draw_popup(
     let s = st.scale;
     let w = st.width as f32;
     let h = st.height as f32;
+    // SAFETY: `paint_popup` calls this between `BeginDraw` and `EndDraw` of `rt`. `frame` and
+    // `colors` outlive the calls that read them, and the brushes come from the same `rt`.
     unsafe {
         let border_b = rt.CreateSolidColorBrush(&colors.border, None)?;
         let hover_b = rt.CreateSolidColorBrush(&colors.hover_bg, None)?;
@@ -301,6 +310,8 @@ fn draw_tile(
     [hover_b, text_b]: [&ID2D1SolidColorBrush; 2],
 ) {
     let icon_sz = 22.0 * s;
+    // SAFETY: `draw_popup` calls this while `rt` is drawing, with brushes from the same `rt`. `rr`
+    // and `dest` are live locals, and `wch` is passed as a slice with its length.
     unsafe {
         if hovered {
             let rr = D2D1_ROUNDED_RECT {
@@ -389,6 +400,8 @@ fn draw_footer(
         right: w - 8.0 * s,
         bottom: st.footer_y + st.footer_h,
     };
+    // SAFETY: `draw_popup` calls this while `rt` is drawing, with brushes from the same `rt`. `frc`
+    // is a live local, and `wlabel` is passed as a slice with its length.
     unsafe {
         rt.DrawText(
             &wlabel,
@@ -421,10 +434,13 @@ fn paint_popup(hwnd: HWND, st: &mut PopupState) {
         width: st.width.max(1),
         height: st.height.max(1),
     };
+    // SAFETY: `rt` is not drawing here, because `BeginDraw` comes later. `size` is a live local.
     let _ = unsafe { rt.Resize(&size) };
 
     let colors = popup_colors(st.light_theme);
 
+    // SAFETY: `draw_popup` returns its errors as a value, so `EndDraw` always follows `BeginDraw`.
+    // Only this thread uses `rt`, because `POPUP_STATE` is a thread local.
     unsafe {
         rt.BeginDraw();
         rt.Clear(Some(&colors.bg));
@@ -447,6 +463,8 @@ fn dispatch_tile_click(hwnd: HWND, local_x: i32, local_y: i32, click: TrayClick)
         x: local_x,
         y: local_y,
     };
+    // SAFETY: `hwnd` is the popup that is processing this click, and `pt` is a live local that
+    // receives the result.
     unsafe {
         let _ = ClientToScreen(hwnd, &mut pt);
     }
@@ -474,12 +492,16 @@ fn dispatch_tile_click(hwnd: HWND, local_x: i32, local_y: i32, click: TrayClick)
     });
 
     if let Some((dock_hwnd, act)) = action {
+        // SAFETY: `hwnd` is the popup that is processing this click. The borrow of `POPUP_STATE` is
+        // over, so the messages that the call sends can use the state.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         PENDING_ACTION.with(|c| {
             *c.borrow_mut() = Some(act);
         });
+        // SAFETY: `WM_TRAY_POPUP_ACTION` has zero parameters. The action stays in `PENDING_ACTION`,
+        // so no pointer goes through the message.
         unsafe {
             let _ = PostMessageW(Some(dock_hwnd), WM_TRAY_POPUP_ACTION, WPARAM(0), LPARAM(0));
         }
@@ -510,11 +532,15 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
             hwndTrack: hwnd,
             dwHoverTime: 0,
         };
+        // SAFETY: `tme` is a live local with its true `cbSize`, and `hwnd` is the popup that is
+        // processing this message.
         unsafe {
             let _ = TrackMouseEvent(&mut tme);
         }
     }
     if changed {
+        // SAFETY: `hwnd` is the popup that is processing `WM_MOUSEMOVE`, and the `None` rectangle
+        // selects its full client area.
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -535,6 +561,8 @@ fn on_mouse_leave(hwnd: HWND) {
         diff
     });
     if changed {
+        // SAFETY: `hwnd` is the popup that is processing `WM_MOUSELEAVE`, and the `None` rectangle
+        // selects its full client area.
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -558,12 +586,16 @@ fn dismiss_popup(hwnd: HWND) {
             st.last_hidden_at = Some(Instant::now());
         }
     });
+    // SAFETY: `hwnd` is the popup that is processing this key or activation message, and the call
+    // takes no pointer.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 
 fn on_paint(hwnd: HWND) {
+    // SAFETY: `hwnd` is the popup that is processing `WM_PAINT`. `BeginPaint` and `EndPaint` are
+    // paired on the local `ps`, with no return between them.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let _ = BeginPaint(hwnd, &mut ps);
@@ -630,6 +662,8 @@ unsafe extern "system" fn tray_popup_wndproc(
             on_paint(hwnd);
             LRESULT(0)
         }
+        // SAFETY: These are the unchanged arguments that Windows passed to this window procedure
+        // for the current message.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -641,6 +675,10 @@ pub struct TrayOverflowPopup {
 
 impl TrayOverflowPopup {
     pub fn new(dock_hwnd: HWND) -> anyhow::Result<Self> {
+        // SAFETY: The class name is static, and `tray_popup_wndproc` has the `WNDPROC` signature
+        // and lives as long as the process. `cls` and `corner` are live locals, and the size of
+        // `corner` is passed. Only this thread uses the single-threaded factory, because
+        // `POPUP_STATE` is a thread local.
         unsafe {
             let hinst = GetModuleHandleW(None)?;
             let cls = WNDCLASSW {
@@ -801,6 +839,8 @@ impl TrayOverflowPopup {
             }
         });
 
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. `dark` is the `BOOL`
+        // that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed with its size.
         unsafe {
             let dark = BOOL::from(!light_theme);
             let _ = DwmSetWindowAttribute(
@@ -836,6 +876,8 @@ impl TrayOverflowPopup {
                 st.last_hidden_at = Some(Instant::now());
             }
         });
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and hiding it
+        // involves no pointer.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -847,6 +889,8 @@ impl Drop for TrayOverflowPopup {
         POPUP_STATE.with(|cell| {
             *cell.borrow_mut() = None;
         });
+        // SAFETY: `new` created `self.hwnd`. The raw handle makes the object `!Send`, so this is
+        // the thread that owns the window, and no method can use the handle after `drop`.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

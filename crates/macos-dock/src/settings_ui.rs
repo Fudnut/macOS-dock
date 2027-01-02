@@ -99,6 +99,8 @@ pub fn take_updated_config() -> Option<DockConfig> {
 }
 
 fn is_checked(parent: HWND, id: usize) -> bool {
+    // SAFETY: `ctrl` is the checkbox that `GetDlgItem` just found in `parent`. `BM_GETCHECK` has
+    // zero parameters and returns the state as a value.
     unsafe {
         let Ok(ctrl) = GetDlgItem(Some(parent), id as i32) else {
             return false;
@@ -108,6 +110,8 @@ fn is_checked(parent: HWND, id: usize) -> bool {
 }
 
 fn set_checked(ctrl: HWND, on: bool) {
+    // SAFETY: `BM_SETCHECK` takes the state as a number and no pointer. If `ctrl` is null because
+    // its creation failed, the send fails.
     unsafe {
         let _ = SendMessageW(
             ctrl,
@@ -119,6 +123,8 @@ fn set_checked(ctrl: HWND, on: bool) {
 }
 
 unsafe fn set_ctrl_font(ctrl: HWND, font: HFONT) {
+    // SAFETY: `WM_SETFONT` takes the font handle as a number. The fonts of the caller stay alive
+    // until the settings window gets `WM_DESTROY`, and a null font selects the system font.
     unsafe {
         let _ = SendMessageW(
             ctrl,
@@ -139,10 +145,14 @@ fn current_bg_brush() -> LRESULT {
 }
 
 fn slider_pos(slider: HWND) -> f32 {
+    // SAFETY: `TBM_GETPOS` has zero parameters and returns the position as a value. `slider` is a
+    // child of the settings window, or null, and then the send fails.
     unsafe { SendMessageW(slider, TBM_GETPOS, Some(WPARAM(0)), Some(LPARAM(0))).0 as f32 }
 }
 
 fn post_to_dock(dock: HWND, msg: u32) {
+    // SAFETY: The custom messages have zero parameters, so no pointer goes to the dock window.
+    // Windows checks `dock`.
     unsafe {
         let _ = PostMessageW(Some(dock), msg, WPARAM(0), LPARAM(0));
     }
@@ -212,6 +222,8 @@ fn on_slider_scroll() {
             "Corner Radius: {} px",
             st.config.corner_radius as i32
         ));
+        // SAFETY: `t1`, `t2` and `t3` are NUL-terminated and live until the end of this closure.
+        // The labels belong to this thread, so each call copies its text before it returns.
         unsafe {
             let _ = SetWindowTextW(st.lbl_icon, PCWSTR(t1.as_ptr()));
             let _ = SetWindowTextW(st.lbl_gap, PCWSTR(t2.as_ptr()));
@@ -230,6 +242,9 @@ fn on_destroy() {
     });
     SETTINGS_STATE.with(|s| {
         if let Some(st) = s.borrow_mut().take() {
+            // SAFETY: `take` removed the state, so each of the three GDI objects is deleted only
+            // once. The window class still names the deleted `bg_brush`, but Windows checks a GDI
+            // handle on each use, so a later erase cannot reach freed memory.
             unsafe {
                 let _ = DeleteObject(HGDIOBJ(st.font.0));
                 let _ = DeleteObject(HGDIOBJ(st.bold_font.0));
@@ -248,6 +263,8 @@ unsafe extern "system" fn settings_wndproc(
     match msg {
         WM_CTLCOLORSTATIC | WM_CTLCOLORDLG => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            // SAFETY: For these messages `wparam` is the device context of the control, and it is
+            // valid until this procedure returns.
             unsafe {
                 // OPAQUE + matching BG_COLOR ensures msctls_trackbar32 erases its background & thumb cleanly!
                 SetBkMode(hdc, OPAQUE);
@@ -258,6 +275,8 @@ unsafe extern "system" fn settings_wndproc(
         }
         WM_CTLCOLORBTN => {
             let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
+            // SAFETY: For `WM_CTLCOLORBTN` `wparam` is the device context of the button, and it is
+            // valid until this procedure returns.
             unsafe {
                 SetBkMode(hdc, TRANSPARENT);
                 SetBkColor(hdc, BG_COLOR);
@@ -274,6 +293,8 @@ unsafe extern "system" fn settings_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            // SAFETY: `hwnd` is the settings window that is processing `WM_CLOSE`, so this is the
+            // thread that created it.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
@@ -283,6 +304,8 @@ unsafe extern "system" fn settings_wndproc(
             on_destroy();
             LRESULT(0)
         }
+        // SAFETY: These are the unchanged arguments that Windows passed to this window procedure
+        // for the current message.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -311,6 +334,9 @@ impl ControlFactory {
     ) -> HWND {
         let cw = to_wide(class);
         let tw = to_wide(text);
+        // SAFETY: `cw` and `tw` are NUL-terminated and outlive the creation call. `id` is a control
+        // ID and not a pointer, because the style has `WS_CHILD`. The fonts live until the settings
+        // window is destroyed.
         unsafe {
             let c = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
@@ -372,6 +398,7 @@ impl ControlFactory {
             id,
             false,
         );
+        // SAFETY: `TBM_SETRANGE` and `TBM_SETPOS` take packed numbers and no pointers.
         unsafe {
             let _ = SendMessageW(slider, TBM_SETRANGE, Some(WPARAM(1)), Some(LPARAM(range)));
             let _ = SendMessageW(slider, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(pos)));
@@ -586,6 +613,8 @@ fn add_action_section(ui: &ControlFactory) {
 }
 
 fn create_ui_font(height: i32, weight: i32) -> HFONT {
+    // SAFETY: All arguments are numbers, except the face name, which is a static NUL-terminated
+    // string.
     unsafe {
         CreateFontW(
             height,
@@ -612,6 +641,9 @@ fn create_settings_window(
     mon: Option<MonitorInfo>,
     scale: f32,
 ) -> windows::core::Result<HWND> {
+    // SAFETY: The class name is static, and `settings_wndproc` has the `WNDPROC` signature and
+    // lives as long as the process. `cls`, `adj` and `title_w` are live locals for the calls that
+    // use them.
     unsafe {
         let cls = WNDCLASSW {
             lpfnWndProc: Some(settings_wndproc),
@@ -672,8 +704,11 @@ fn create_settings_window(
 pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: bool) {
     let existing = SETTINGS_STATE.with(|s| s.borrow().as_ref().and_then(|st| st.hwnd));
     if let Some(h) = existing
+        // SAFETY: `h` is passed by value, and the call only asks if it is a window.
         && unsafe { IsWindow(Some(h)).as_bool() }
     {
+        // SAFETY: `h` was created on this thread and is passed by value, so a window that is gone
+        // only makes the call fail.
         unsafe {
             let _ = ShowWindow(h, SW_SHOW);
         }
@@ -684,6 +719,9 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
     let mon = primary_monitor();
     let scale = mon.as_ref().map(|m| m.scale()).unwrap_or(1.0).max(1.0);
 
+    // SAFETY: `icc` and `dark` are live locals, each passed with its true size. If the window
+    // creation fails, `bg_brush` is deleted once and removed from `ACTIVE_BG_BRUSH`. If not,
+    // `SETTINGS_STATE` takes the brush and both fonts, and `on_destroy` deletes them.
     unsafe {
         let icc = INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
