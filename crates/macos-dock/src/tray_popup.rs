@@ -46,9 +46,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW,
     LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_CLOSE, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 use windows_numerics::Vector2;
@@ -586,8 +586,8 @@ fn dismiss_popup(hwnd: HWND) {
             st.last_hidden_at = Some(Instant::now());
         }
     });
-    // SAFETY: `hwnd` is the popup that is processing this key or activation message, and the call
-    // takes no pointer.
+    // SAFETY: `hwnd` is the popup that is processing this key, activation or close message, and the
+    // call takes no pointer.
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -656,6 +656,10 @@ unsafe extern "system" fn tray_popup_wndproc(
                 // WA_INACTIVE: clicked outside -> dismiss popup cleanly
                 dismiss_popup(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            dismiss_popup(hwnd);
             LRESULT(0)
         }
         WM_PAINT => {
@@ -839,9 +843,8 @@ impl TrayOverflowPopup {
             }
         });
 
-        // SAFETY: `new` created `self.hwnd`. If Windows closed the popup earlier, the calls only
-        // fail. `dark` is the `BOOL` that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed
-        // with its size.
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. `dark` is the `BOOL`
+        // that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed with its size.
         unsafe {
             let dark = BOOL::from(!light_theme);
             let _ = DwmSetWindowAttribute(
@@ -877,8 +880,8 @@ impl TrayOverflowPopup {
                 st.last_hidden_at = Some(Instant::now());
             }
         });
-        // SAFETY: `new` created `self.hwnd`, and hiding it involves no pointer. If Windows closed
-        // the popup earlier, the call only fails.
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and hiding it
+        // involves no pointer.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -891,10 +894,28 @@ impl Drop for TrayOverflowPopup {
             *cell.borrow_mut() = None;
         });
         // SAFETY: `new` created `self.hwnd`. The raw handle makes the object `!Send`, so this is
-        // the thread that owns the window, and no method can use the handle after `drop`. If Windows
-        // closed the popup earlier, the call only fails.
+        // the thread that owns the window, and no method can use the handle after `drop`.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, SendMessageW};
+
+    #[test]
+    fn close_message_keeps_the_popup_window() -> anyhow::Result<()> {
+        let popup = TrayOverflowPopup::new(HWND::default())?;
+        // SAFETY: `popup` owns the window until the end of this test. `WM_CLOSE` has no parameters,
+        // and `IsWindow` only checks the handle.
+        let alive = unsafe {
+            SendMessageW(popup.hwnd, WM_CLOSE, None, None);
+            IsWindow(Some(popup.hwnd)).as_bool()
+        };
+        assert!(alive);
+        Ok(())
     }
 }
