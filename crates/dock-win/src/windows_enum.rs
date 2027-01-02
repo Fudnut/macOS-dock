@@ -120,7 +120,7 @@ pub(crate) fn quick_settings_window() -> Option<HWND> {
     runs_file(pid, crate::system_file("ShellHost.exe")).then_some(panel)
 }
 
-pub(crate) fn window_class(hwnd: HWND) -> String {
+fn window_class(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     // SAFETY: The wrapper passes the pointer and length of `buf`, so Windows cannot write past its
     // 128 units.

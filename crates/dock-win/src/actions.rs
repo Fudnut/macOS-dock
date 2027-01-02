@@ -197,7 +197,7 @@ pub fn trigger_start_menu() {
 }
 
 pub fn trigger_search() {
-    shell_open("ms-search:", "", "");
+    open_in_explorer("shell:AppsFolder\\MicrosoftWindows.Client.CBS_cw5n1h2txyewy!CortanaUI");
 }
 
 pub fn trigger_quick_settings() {

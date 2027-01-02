@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use dock_core::config::DockConfig;
-use dock_core::guard_state::{ShellStateFile, is_taskbar_class};
+use dock_core::guard_state::ShellStateFile;
 use windows::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
@@ -26,13 +26,13 @@ use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
-    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, WM_SETTINGCHANGE,
+    FindWindowExW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible, SMTO_ABORTIFHUNG,
+    SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, WM_SETTINGCHANGE,
 };
-use windows::core::{BOOL, Owned, PCWSTR, w};
+use windows::core::{Owned, PCWSTR, w};
 
-use crate::windows_enum::{runs_file, window_class};
+use crate::windows_enum::runs_file;
 use crate::{registry_dword, to_wide};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -48,47 +48,28 @@ fn runs_windows_explorer(hwnd: HWND) -> bool {
     runs_file(pid, crate::explorer_path())
 }
 
-unsafe extern "system" fn enum_explorer_taskbars_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    if is_taskbar_class(&window_class(hwnd)) && runs_windows_explorer(hwnd) {
-        // SAFETY: `EnumWindows` passes back the `lparam` from `find_explorer_taskbars`, a pointer
-        // to its live `Vec`. That function does not touch the `Vec` until the enumeration ends, so
-        // this is the only reference.
-        unsafe { &mut *(lparam.0 as *mut Vec<HWND>) }.push(hwnd);
-    }
-    BOOL(1)
+fn explorer_windows(class: PCWSTR) -> impl Iterator<Item = HWND> {
+    let mut after = None;
+    std::iter::from_fn(move || {
+        // SAFETY: Each caller passes a static class name. `after` is null or the window from the
+        // previous step, and if that window is gone the call fails and the search ends.
+        after = unsafe { FindWindowExW(None, after, class, None) }.ok();
+        after
+    })
+    .filter(|hwnd| runs_windows_explorer(*hwnd))
 }
 
 /// Lists all genuine Explorer taskbar windows (`Shell_TrayWnd` and `Shell_SecondaryTrayWnd`).
 /// Never matches our own proxy `Shell_TrayWnd` because it verifies `explorer.exe`.
 pub(crate) fn find_explorer_taskbars() -> Vec<HWND> {
-    let mut list = Vec::new();
-    // SAFETY: `EnumWindows` calls `enum_explorer_taskbars_cb` only before it returns, on this
-    // thread, so the pointer to `list` stays valid. The callback casts it back to the same `Vec`
-    // type.
-    unsafe {
-        let _ = EnumWindows(
-            Some(enum_explorer_taskbars_cb),
-            LPARAM(&mut list as *mut Vec<HWND> as isize),
-        );
-    }
-    list
+    explorer_windows(w!("Shell_TrayWnd"))
+        .chain(explorer_windows(w!("Shell_SecondaryTrayWnd")))
+        .collect()
 }
 
 /// Returns Explorer's primary `Shell_TrayWnd` HWND (ignoring any proxy `Shell_TrayWnd`).
 pub(crate) fn find_explorer_primary_tray() -> Option<HWND> {
-    // Tray notifications can be frequent. Only query matching top-level windows.
-    let mut after = None;
-    while let Ok(hwnd) =
-        // SAFETY: The class name is a static string. `after` is null or the window from the previous
-        // step, and if that window is gone the call fails and the loop ends.
-        unsafe { FindWindowExW(None, after, w!("Shell_TrayWnd"), None) }
-    {
-        if runs_windows_explorer(hwnd) {
-            return Some(hwnd);
-        }
-        after = Some(hwnd);
-    }
-    None
+    explorer_windows(w!("Shell_TrayWnd")).next()
 }
 
 fn get_explorer_autohide() -> Option<bool> {

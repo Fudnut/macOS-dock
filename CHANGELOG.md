@@ -2,6 +2,12 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- The Search button opens the full Search panel again. Windows now shows an empty panel for the request that the dock used before.
+- The Windows taskbar comes back when the dock closes while Search is open. Before, it stayed hidden.
+
 ## [0.1.15] - 2027-01-02
 
 ### Fixed

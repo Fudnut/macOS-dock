@@ -53,11 +53,6 @@ impl ShellStateFile {
     }
 }
 
-/// Checks whether a Win32 class name is an Explorer taskbar window on Windows 11.
-pub fn is_taskbar_class(class: &str) -> bool {
-    class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -78,13 +73,5 @@ mod tests {
         ShellStateFile::clear_in(&dir);
         assert_eq!(ShellStateFile::load_from(&dir), None);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn taskbar_class_matching_is_exact() {
-        assert!(is_taskbar_class("Shell_TrayWnd"));
-        assert!(is_taskbar_class("Shell_SecondaryTrayWnd"));
-        assert!(!is_taskbar_class("Shell_TrayWnd2"));
-        assert!(!is_taskbar_class("CabinetWClass"));
     }
 }
