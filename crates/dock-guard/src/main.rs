@@ -53,6 +53,8 @@ fn runs_windows_explorer(pid: u32) -> bool {
     }
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: `h` is opened here and closed once before any return that follows. `len` starts as
+    // the size of `buf`, so Windows writes only inside `buf`.
     let path = unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -69,6 +71,8 @@ fn runs_windows_explorer(pid: u32) -> bool {
         }
         PathBuf::from(String::from_utf16_lossy(&buf[..len as usize]))
     };
+    // SAFETY: The wrapper passes the pointer and length of `buf`, so Windows cannot write past its
+    // 1024 units.
     let n = unsafe { GetWindowsDirectoryW(Some(&mut buf)) } as usize;
     if n == 0 || n >= buf.len() {
         return false;
@@ -78,6 +82,8 @@ fn runs_windows_explorer(pid: u32) -> bool {
 }
 
 fn process_start_time(pid: u32) -> Option<u64> {
+    // SAFETY: `h` is opened here and closed once after the query. The four `FILETIME` out pointers
+    // are locals that outlive `GetProcessTimes`.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut c, mut e, mut k, mut u) = (
@@ -97,6 +103,9 @@ struct TaskbarCollector {
 }
 
 unsafe extern "system" fn enum_taskbars_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `EnumWindows` passes back the `lparam` from `find_explorer_taskbars`, a pointer to
+    // its live `TaskbarCollector`. That function does not touch the collector until the enumeration
+    // ends, so this is the only reference.
     unsafe {
         let col = &mut *(lparam.0 as *mut TaskbarCollector);
         let mut buf = [0u16; 64];
@@ -121,6 +130,8 @@ fn find_explorer_taskbars() -> Vec<(HWND, String, u32)> {
     let mut col = TaskbarCollector {
         windows: Vec::new(),
     };
+    // SAFETY: `EnumWindows` calls `enum_taskbars_cb` only before it returns, on this thread, so the
+    // pointer to `col` stays valid. The callback casts it back to the same type.
     unsafe {
         let _ = EnumWindows(
             Some(enum_taskbars_cb),
@@ -143,6 +154,8 @@ fn restore_autohide_if_recorded(original_autohide: Option<bool>, primary_tray: O
         lParam: LPARAM((if was_autohide { ABS_AUTOHIDE } else { 0 } | ABS_ALWAYSONTOP) as isize),
         ..Default::default()
     };
+    // SAFETY: `abd` is a live local with its true `cbSize`. `ABM_SETSTATE` reads only `hWnd` and
+    // `lParam` from it, and Windows checks `hWnd`.
     unsafe {
         SHAppBarMessage(ABM_SETSTATE, &mut abd);
     }
@@ -155,6 +168,9 @@ fn restore_searchbox_mode_if_recorded(original_mode: Option<u32>) {
     let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Search");
     let val_name = to_wide("SearchboxTaskbarMode");
     let param = to_wide("ImmersiveColorSet");
+    // SAFETY: `subkey`, `val_name` and `param` are NUL-terminated and live to the end of this
+    // function. `hkey` is used only after a successful open and closed once. Windows copies the
+    // `param` string for other processes, and this process has no window that could read it later.
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -195,6 +211,9 @@ fn restore_all(state_dir: &Path) {
     if let Some(ref st) = state {
         for rec in &st.hidden_windows {
             let hwnd = HWND(rec.handle as *mut _);
+            // SAFETY: The saved `hwnd` can be stale, but each call takes it by value and Windows
+            // checks it, so a dead window only gives an error. `buf` and `pid` are locals that
+            // outlive the calls that fill them.
             unsafe {
                 let mut buf = [0u16; 64];
                 let n = GetClassNameW(hwnd, &mut buf);
@@ -237,6 +256,8 @@ fn restore_all(state_dir: &Path) {
         if class == "Shell_TrayWnd" && primary_tray.is_none() {
             primary_tray = Some(hwnd);
         }
+        // SAFETY: `hwnd` comes from the enumeration above and is passed by value. If Explorer
+        // destroyed the window since then, both calls fail without a memory access here.
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() {
                 let _ = SetWindowPos(
@@ -261,6 +282,8 @@ fn restore_all(state_dir: &Path) {
     for _ in 0..10 {
         if taskbars
             .iter()
+            // SAFETY: `h` is only a window handle value from `taskbars`. For a window that is gone,
+            // Windows returns false.
             .all(|(h, _, _)| unsafe { IsWindowVisible(*h).as_bool() })
         {
             break;
@@ -284,7 +307,11 @@ fn job_limits_allow_independent_watch(limit_flags: u32) -> bool {
 
 fn can_watch_independently() -> bool {
     let mut in_job = BOOL::default();
+    // SAFETY: `GetCurrentProcess` takes no arguments and returns a pseudo handle that needs no
+    // close.
     let cur = unsafe { GetCurrentProcess() };
+    // SAFETY: `cur` is the pseudo handle of this process, which is always valid, and `in_job` is a
+    // live local `BOOL` for the result.
     if unsafe { IsProcessInJob(cur, None, &mut in_job) }.is_err() {
         return false;
     }
@@ -297,6 +324,8 @@ fn can_watch_independently() -> bool {
     // on close or cannot be queried.
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     let mut ret_len = 0u32;
+    // SAFETY: `None` selects the job of this process. `info` is the structure that
+    // `JobObjectExtendedLimitInformation` requires, and the length passed is its size.
     let queried = unsafe {
         QueryInformationJobObject(
             None,
@@ -329,6 +358,8 @@ fn guard_refuses_to_arm_inside_a_job() {
         assert!(result.success());
         return;
     }
+    // SAFETY: `job` is a new handle that stays open until the child process exits. `limits` is the
+    // structure that `JobObjectExtendedLimitInformation` requires, with its true size.
     unsafe {
         let job = CreateJobObjectW(None, None).unwrap();
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -356,6 +387,9 @@ fn guard_allows_benign_non_kill_job_limits() {
     assert!(!job_limits_allow_independent_watch(0x2000));
     assert!(!job_limits_allow_independent_watch(0x2800));
 
+    // SAFETY: `job` is a new handle, used until the one `CloseHandle` at the end. `info` and
+    // `queried` are the structure that `JobObjectExtendedLimitInformation` requires, each passed
+    // with its true size.
     unsafe {
         let job = CreateJobObjectW(None, None).unwrap();
         let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -439,6 +473,9 @@ fn main() {
         return;
     };
 
+    // SAFETY: Each handle is checked when it is opened, and is closed once after its last use.
+    // `ready_w` and `stop_w` are NUL-terminated and outlive the `OpenEventW` calls. `handles` holds
+    // two handles that stay open during the wait.
     unsafe {
         // A fallback spawn can inherit the host's job. Never signal readiness if
         // job termination could also take the watchdog down, or the check failed.
