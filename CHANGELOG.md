@@ -2,6 +2,11 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.14] - 2027-01-02
+
+### Fixed
+- The dock now starts on PCs that do not have the Microsoft Visual C++ runtime. Before, Windows said that `VCRUNTIME140.dll` was not found.
+
 ## [0.1.13] - 2027-01-02
 
 ### Added
