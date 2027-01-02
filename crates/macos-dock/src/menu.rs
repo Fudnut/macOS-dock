@@ -41,6 +41,33 @@ pub enum DockMenuAction {
     QuitAndRestore,
 }
 
+struct PopupMenu(HMENU);
+
+impl PopupMenu {
+    fn new() -> Option<Self> {
+        // SAFETY: The call takes no arguments. The result owns the new menu until `drop`.
+        unsafe { CreatePopupMenu().ok().map(Self) }
+    }
+
+    fn add_submenu(&self, label: &str) -> Option<HMENU> {
+        // SAFETY: The call takes no arguments. `append_str` makes the new menu a submenu of this
+        // menu, which then owns it.
+        let submenu = unsafe { CreatePopupMenu().ok()? };
+        append_str(self.0, MF_POPUP, submenu.0 as usize, label);
+        Some(submenu)
+    }
+}
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        // SAFETY: Only `new` makes this object, and it owns the menu, so the menu and its submenus
+        // are destroyed once.
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
 fn append_str(
     menu: HMENU,
     flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
@@ -63,20 +90,19 @@ fn append_sep(menu: HMENU) {
     }
 }
 
-fn track_menu(hwnd: HWND, menu: HMENU, screen_x: i32, screen_y: i32) -> u32 {
-    // SAFETY: Both callers create `menu` for this call and do not use it afterward, so it is
-    // destroyed once, after `TrackPopupMenuEx` returned. The `None` parameters are optional.
+fn track_menu(hwnd: HWND, menu: PopupMenu, screen_x: i32, screen_y: i32) -> u32 {
+    // SAFETY: This function owns `menu`, so it is destroyed only after `TrackPopupMenuEx` returned.
+    // The `None` parameter is optional.
     unsafe {
         let _ = SetForegroundWindow(hwnd);
         let cmd = TrackPopupMenuEx(
-            menu,
+            menu.0,
             (TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_RIGHTBUTTON).0,
             screen_x,
             screen_y,
             hwnd,
             None,
         );
-        let _ = DestroyMenu(menu);
         cmd.0 as u32
     }
 }
@@ -91,9 +117,8 @@ pub fn show_app_menu(
     screen_x: i32,
     screen_y: i32,
 ) -> Option<AppMenuAction> {
-    // SAFETY: The call takes no arguments. `track_menu` destroys the new menu at the end of this
-    // function.
-    let menu = unsafe { CreatePopupMenu().ok()? };
+    let popup = PopupMenu::new()?;
+    let menu = popup.0;
     const FIRST_JUMP: usize = 100;
     let jumps = dock_win::jump_list::entries(app);
     let mut group = None;
@@ -151,7 +176,7 @@ pub fn show_app_menu(
         append_str(menu, MF_STRING, 7, &close_lbl);
     }
 
-    match track_menu(hwnd, menu, screen_x, screen_y) {
+    match track_menu(hwnd, popup, screen_x, screen_y) {
         1 => Some(AppMenuAction::OpenOrFocus),
         2 => Some(AppMenuAction::NewInstance),
         3 => Some(AppMenuAction::TogglePin),
@@ -192,18 +217,11 @@ pub fn show_dock_menu(
     screen_x: i32,
     screen_y: i32,
 ) -> Option<DockMenuAction> {
-    // SAFETY: The call takes no arguments. `track_menu` destroys the new menu, with its submenus,
-    // at the end of this function. If a later creation fails, the early return only leaks the menus.
-    let menu = unsafe { CreatePopupMenu().ok()? };
-    // SAFETY: The call takes no arguments. If all menus are created, the new menu becomes a
-    // submenu of `menu` below, which then owns it.
-    let edge_sub = unsafe { CreatePopupMenu().ok()? };
-    // SAFETY: The call takes no arguments. `menu` owns the new menu after the "Dock Style" item is
-    // added.
-    let style_sub = unsafe { CreatePopupMenu().ok()? };
-    // SAFETY: The call takes no arguments. `menu` owns the new menu after the "Magnification" item
-    // is added.
-    let mag_sub = unsafe { CreatePopupMenu().ok()? };
+    let popup = PopupMenu::new()?;
+    let menu = popup.0;
+    let edge_sub = popup.add_submenu("Position on Screen")?;
+    let style_sub = popup.add_submenu("Dock Style")?;
+    let mag_sub = popup.add_submenu("Magnification")?;
 
     for (id, edge) in [
         (10, DockEdge::Top),
@@ -238,9 +256,6 @@ pub fn show_dock_menu(
         append_str(mag_sub, f, id, mag.label());
     }
 
-    append_str(menu, MF_POPUP, edge_sub.0 as usize, "Position on Screen");
-    append_str(menu, MF_POPUP, style_sub.0 as usize, "Dock Style");
-    append_str(menu, MF_POPUP, mag_sub.0 as usize, "Magnification");
     append_sep(menu);
 
     let chk = |on: bool| {
@@ -276,7 +291,7 @@ pub fn show_dock_menu(
     append_sep(menu);
     append_str(menu, MF_STRING, 99, "Restore Windows Taskbar && Quit");
 
-    match track_menu(hwnd, menu, screen_x, screen_y) {
+    match track_menu(hwnd, popup, screen_x, screen_y) {
         10 => Some(DockMenuAction::SetEdge(DockEdge::Top)),
         11 => Some(DockMenuAction::SetEdge(DockEdge::Bottom)),
         12 => Some(DockMenuAction::SetEdge(DockEdge::Left)),
