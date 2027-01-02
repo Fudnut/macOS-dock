@@ -36,11 +36,17 @@ fn verified_app_id(exe: Option<&str>, reported: Option<String>) -> Option<String
 #[test]
 fn explorer_id_requires_the_windows_binary() {
     let explorer = crate::explorer_path().unwrap();
-    assert_eq!(verified_app_id(explorer.to_str(), None).as_deref(), Some(EXPLORER_ID));
+    assert_eq!(
+        verified_app_id(explorer.to_str(), None).as_deref(),
+        Some(EXPLORER_ID)
+    );
     let other = Some(r"C:\Other\explorer.exe");
     assert_eq!(verified_app_id(other, Some(EXPLORER_ID.into())), None);
     assert_eq!(verified_app_id(None, Some(EXPLORER_ID.into())), None);
-    assert_eq!(verified_app_id(other, Some("Other".into())).as_deref(), Some("Other"));
+    assert_eq!(
+        verified_app_id(other, Some("Other".into())).as_deref(),
+        Some("Other")
+    );
 }
 
 fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {

@@ -319,8 +319,8 @@ impl IconCache {
         fallback: Option<&IconSource>,
     ) -> Option<&IconBitmap> {
         if !self.entries.contains_key(primary) {
-            let loaded = extract_icon(primary, 128)
-                .or_else(|| fallback.and_then(|f| extract_icon(f, 128)));
+            let loaded =
+                extract_icon(primary, 128).or_else(|| fallback.and_then(|f| extract_icon(f, 128)));
             self.entries.insert(primary.clone(), loaded);
         }
         self.entries.get(primary).and_then(|o| o.as_ref())

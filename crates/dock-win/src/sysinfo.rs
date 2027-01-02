@@ -1,17 +1,19 @@
 //! Live Windows 11 system state: dark/light theme, Core Audio volume & mute, network status,
 //! local clock/date formatting, and Start-with-Windows registry entry.
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE, SYSTEMTIME};
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE, SYSTEMTIME,
+};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
 use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
-    RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
-    RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
+    RegSetValueExW,
 };
+use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::core::PCWSTR;
 
 use crate::to_wide;
@@ -70,7 +72,9 @@ fn default_audio_volume() -> Option<IAudioEndpointVolume> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia).ok()?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .ok()?;
         device.Activate(CLSCTX_ALL, None).ok()
     }
 }
@@ -144,8 +148,16 @@ fn clock_text(now: SYSTEMTIME, clock_24h: bool) -> (String, String) {
 
 #[test]
 fn local_clock_formats_noon_and_midnight() {
-    let mut now = SYSTEMTIME { wMonth: 1, wDay: 1, wMinute: 5, ..Default::default() };
-    assert_eq!(clock_text(now, false), ("12:05 AM".into(), "Sun Jan 1".into()));
+    let mut now = SYSTEMTIME {
+        wMonth: 1,
+        wDay: 1,
+        wMinute: 5,
+        ..Default::default()
+    };
+    assert_eq!(
+        clock_text(now, false),
+        ("12:05 AM".into(), "Sun Jan 1".into())
+    );
     assert_eq!(clock_text(now, true).0, "00:05");
     now.wHour = 12;
     assert_eq!(clock_text(now, false).0, "12:05 PM");
@@ -180,7 +192,10 @@ fn startup_cleanup_only_matches_our_executable() {
     assert!(startup_matches(r#""C:\Apps\MACOS-DOCK.exe""#, path));
     assert!(startup_matches(path, path));
     assert!(!startup_matches(r#""C:\Other\macos-dock.exe""#, path));
-    assert!(!startup_matches(r#""C:\Apps\macos-dock.exe" --custom"#, path));
+    assert!(!startup_matches(
+        r#""C:\Apps\macos-dock.exe" --custom"#,
+        path
+    ));
     assert!(!startup_matches("", path));
 }
 
@@ -193,28 +208,54 @@ pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
     let val_name = to_wide(RUN_VALUE_NAME);
     unsafe {
         let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        let access = if enable { KEY_SET_VALUE } else { KEY_QUERY_VALUE | KEY_SET_VALUE };
-        let opened = RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), access, &mut hkey);
+        let access = if enable {
+            KEY_SET_VALUE
+        } else {
+            KEY_QUERY_VALUE | KEY_SET_VALUE
+        };
+        let opened = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            access,
+            &mut hkey,
+        );
         if !enable && opened == ERROR_FILE_NOT_FOUND {
             return Ok(());
         }
         opened.ok().map_err(|e| format!("open Run key: {e}"))?;
 
         let result = if enable {
-            let bytes =
-                std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * size_of::<u16>());
-            RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
-                .ok()
-                .map_err(|e| format!("set Run value: {e}"))
+            let bytes = std::slice::from_raw_parts(
+                wide.as_ptr().cast::<u8>(),
+                wide.len() * size_of::<u16>(),
+            );
+            RegSetValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                Some(0),
+                REG_SZ,
+                Some(bytes),
+            )
+            .ok()
+            .map_err(|e| format!("set Run value: {e}"))
         } else {
             // A different installation may now own the shared Run value.
             let mut buf = vec![0u16; wide.len()];
             let mut size = (buf.len() * size_of::<u16>()) as u32;
             let read = RegGetValueW(
-                hkey, None, PCWSTR(val_name.as_ptr()), RRF_RT_REG_SZ, None,
-                Some(buf.as_mut_ptr().cast()), Some(&mut size),
+                hkey,
+                None,
+                PCWSTR(val_name.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
             );
-            if matches!(read, ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE) {
+            if matches!(
+                read,
+                ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE
+            ) {
                 Ok(())
             } else if read.is_err() {
                 Err(format!("read Run value: {read:?}"))

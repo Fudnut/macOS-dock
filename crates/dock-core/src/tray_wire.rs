@@ -161,7 +161,11 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
     };
 
     let tip = if update && flags & nif::TIP != 0 {
-        Some(read_utf16_z(data, BASE + 0x018, if size == 152 { 64 } else { 128 })?)
+        Some(read_utf16_z(
+            data,
+            BASE + 0x018,
+            if size == 152 { 64 } else { 128 },
+        )?)
     } else {
         None
     };
@@ -349,7 +353,14 @@ mod tests {
         assert!(parse_notify_icon(&data).is_some());
         assert!(parse_notify_icon(&data[..963]).is_none());
         assert!(parse_notify_icon(&[0; 964]).is_none());
-        for (offset, val) in [(0, 0u32), (4, 5), (8, 1), (12, 0), (20, 256), (20, nif::GUID)] {
+        for (offset, val) in [
+            (0, 0u32),
+            (4, 5),
+            (8, 1),
+            (12, 0),
+            (20, 256),
+            (20, nif::GUID),
+        ] {
             let mut bad = data;
             bad[offset..offset + 4].copy_from_slice(&val.to_le_bytes());
             assert!(parse_notify_icon(&bad).is_none());

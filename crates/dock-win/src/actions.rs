@@ -69,7 +69,9 @@ pub fn launch(target: &LaunchTarget) {
         }
         LaunchTarget::Packaged(aumid) => {
             let arg = format!("shell:AppsFolder\\{aumid}");
-            let Some(path) = crate::explorer_path() else { return };
+            let Some(path) = crate::explorer_path() else {
+                return;
+            };
             let file = to_wide(&path.to_string_lossy());
             let params = to_wide(&arg);
             unsafe {
@@ -116,9 +118,8 @@ pub fn focus_window(hwnd_val: isize) {
 
         // Temporarily share input queue with the current foreground thread (and target thread)
         // so Windows allows our non-activating dock to transfer focus above overlapping windows.
-        let attached_fg = fg_tid != 0
-            && fg_tid != cur_tid
-            && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let attached_fg =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
         let attached_target = target_tid != 0
             && target_tid != cur_tid
             && target_tid != fg_tid
@@ -205,7 +206,9 @@ pub fn open_place(place: Place) {
             .unwrap_or_else(|| "shell:Downloads".into()),
         Place::RecycleBin => "shell:RecycleBinFolder".into(),
     };
-    let Some(path) = crate::explorer_path() else { return };
+    let Some(path) = crate::explorer_path() else {
+        return;
+    };
     let exe = to_wide(&path.to_string_lossy());
     let arg = to_wide(&target);
     unsafe {
@@ -222,7 +225,9 @@ pub fn open_place(place: Place) {
 
 /// Opens File Explorer highlighting the executable/shortcut path on disk.
 pub fn open_file_location(path: &Path) {
-    let Some(explorer) = crate::explorer_path() else { return };
+    let Some(explorer) = crate::explorer_path() else {
+        return;
+    };
     let _ = Command::new(explorer)
         .arg(format!("/select,{}", path.display()))
         .spawn();
@@ -230,7 +235,9 @@ pub fn open_file_location(path: &Path) {
 
 /// Opens Task Manager.
 pub fn open_task_manager() {
-    let Some(path) = crate::system_file("taskmgr.exe") else { return };
+    let Some(path) = crate::system_file("taskmgr.exe") else {
+        return;
+    };
     let exe = to_wide(&path.to_string_lossy());
     unsafe {
         ShellExecuteW(
@@ -277,7 +284,8 @@ fn show_start() -> windows_core::Result<()> {
     const LAUNCHER: GUID = GUID::from_u128(0x6f86e01c_c649_4d61_be23_f1322ddeca9d);
     const START_BUTTON: u32 = 11;
     unsafe {
-        let shell: IServiceProvider = CoCreateInstance(&IMMERSIVE_SHELL, None, CLSCTX_LOCAL_SERVER)?;
+        let shell: IServiceProvider =
+            CoCreateInstance(&IMMERSIVE_SHELL, None, CLSCTX_LOCAL_SERVER)?;
         let launcher: IImmersiveLauncher = shell.QueryService(&LAUNCHER)?;
         launcher.show_start_view(START_BUTTON, 0).ok()
     }

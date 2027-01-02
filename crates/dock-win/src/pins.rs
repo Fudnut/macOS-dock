@@ -108,7 +108,8 @@ fn parse_taskband_records(blob: &[u8]) -> Vec<Vec<String>> {
         let Some(len_bytes) = blob.get(pos + 1..pos + 5) else {
             break;
         };
-        let len = u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
+        let len =
+            u32::from_le_bytes([len_bytes[0], len_bytes[1], len_bytes[2], len_bytes[3]]) as usize;
         let Some(rec) = blob.get(pos + 5..pos + 5 + len) else {
             break;
         };
@@ -197,7 +198,8 @@ fn expand_env_vars(s: &str) -> String {
 fn resolve_lnk(lnk_path: &Path) -> LinkInfo {
     let mut info = LinkInfo::default();
     unsafe {
-        let Ok(link): Result<IShellLinkW, _> = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
+        let Ok(link): Result<IShellLinkW, _> =
+            CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
         else {
             return info;
         };
@@ -256,9 +258,7 @@ pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
     {
         for entry in entries.flatten() {
             let p = entry.path();
-            if p.extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-            {
+            if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
                 lnk_files.push(p);
             }
         }
@@ -308,7 +308,10 @@ pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
             if used[idx] {
                 continue;
             }
-            let Some(fname) = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()) else {
+            let Some(fname) = p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            else {
                 continue;
             };
             if texts

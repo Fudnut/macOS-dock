@@ -66,7 +66,12 @@ pub fn bell(distance: f32, reach: f32) -> f32 {
 }
 
 /// Magnification scale factor for an icon whose rest center is `distance` px from the pointer.
-pub fn scale_factor(distance: f32, icon_size: f32, strength: MagnifyStrength, presence: f32) -> f32 {
+pub fn scale_factor(
+    distance: f32,
+    icon_size: f32,
+    strength: MagnifyStrength,
+    presence: f32,
+) -> f32 {
     let reach = REACH_SLOTS * (icon_size + ICON_GAP);
     1.0 + (strength.peak() - 1.0) * presence.clamp(0.0, 1.0) * bell(distance, reach)
 }
@@ -277,14 +282,30 @@ mod tests {
 
     #[test]
     fn magnified_spans_grow_under_cursor_without_overlap() {
-        let slots = [SlotKind::Icon, SlotKind::Icon, SlotKind::Icon, SlotKind::Separator, SlotKind::Icon];
+        let slots = [
+            SlotKind::Icon,
+            SlotKind::Icon,
+            SlotKind::Icon,
+            SlotKind::Separator,
+            SlotKind::Icon,
+        ];
         let (rest, rest_len) = rest_spans(&slots, 46.0);
         let center_1 = rest[1].0 + rest[1].1 * 0.5;
-        let (mag, mag_len) = magnified_spans(&slots, 46.0, MagnifyStrength::Full, Some(center_1), 1.0, None);
+        let (mag, mag_len) = magnified_spans(
+            &slots,
+            46.0,
+            MagnifyStrength::Full,
+            Some(center_1),
+            1.0,
+            None,
+        );
         assert!(mag_len > rest_len);
         assert!((mag[1].1 - 46.0 * 1.80).abs() < 0.01);
         for pair in mag.windows(2) {
-            assert!(pair[0].0 + pair[0].1 <= pair[1].0 + 0.01, "slots must not overlap");
+            assert!(
+                pair[0].0 + pair[0].1 <= pair[1].0 + 0.01,
+                "slots must not overlap"
+            );
         }
     }
 

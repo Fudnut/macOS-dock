@@ -7,8 +7,8 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
 use dock_core::tray_wire::{
@@ -20,13 +20,12 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW,
-    DestroyWindow, DispatchMessageW, GetMessageW, GetPropW, GetWindowThreadProcessId, HICON,
-    HWND_BROADCAST, HWND_TOPMOST, IsWindow, KillTimer, MSG, PostMessageW, RemovePropW,
-    PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SendNotifyMessageW, SetPropW, SetTimer,
-    SetWindowPos, TranslateMessage, WM_COPYDATA, WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    AllowSetForegroundWindow, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    GetMessageW, GetPropW, GetWindowThreadProcessId, HICON, HWND_BROADCAST, HWND_TOPMOST, IsWindow,
+    KillTimer, MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    RemovePropW, SMTO_ABORTIFHUNG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW,
+    SendNotifyMessageW, SetPropW, SetTimer, SetWindowPos, TranslateMessage, WM_COPYDATA,
+    WM_DESTROY, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -84,15 +83,19 @@ impl TrayShared {
     fn apply_packet(&self, pkt: NotifyIconPacket, owner_pid: u32) -> bool {
         let key = pkt.key();
         // Extract icon bitmap synchronously while the sender's HICON is guaranteed alive.
-        let bmp = pkt.hicon.and_then(|h| hicon_to_bgra(HICON(h as *mut c_void)));
+        let bmp = pkt
+            .hicon
+            .and_then(|h| hicon_to_bgra(HICON(h as *mut c_void)));
 
         let mut list = self.icons.lock();
         let mut idx_map = self.index.lock();
 
-        if owner_pid == 0 || idx_map.get(&key).is_some_and(|&pos| {
-            let old = &list[pos];
-            old.owner_pid != owner_pid || old.hwnd != pkt.hwnd
-        }) {
+        if owner_pid == 0
+            || idx_map.get(&key).is_some_and(|&pos| {
+                let old = &list[pos];
+                old.owner_pid != owner_pid || old.hwnd != pkt.hwnd
+            })
+        {
             return false;
         }
 
@@ -205,7 +208,9 @@ fn valid_shell_request(kind: usize, data: &[u8]) -> bool {
             _ => false,
         },
         DW_ICON_RECT if data.len() == 40 => {
-            field(0) != 0 && matches!(field(4), 1 | 2) && matches!(field(8), 28 | 32 | 40)
+            field(0) != 0
+                && matches!(field(4), 1 | 2)
+                && matches!(field(8), 28 | 32 | 40)
                 && (field(16) != 0 || data[24..].iter().any(|&b| b != 0))
         }
         _ => false,
@@ -266,16 +271,21 @@ unsafe extern "system" fn tray_proxy_wndproc(
             let Some(cds) = (unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() }) else {
                 return LRESULT(0);
             };
-            if cds.lpData.is_null() || !(1..=EXTENDED_NOTIFY_PACKET_SIZE).contains(&(cds.cbData as usize)) {
+            if cds.lpData.is_null()
+                || !(1..=EXTENDED_NOTIFY_PACKET_SIZE).contains(&(cds.cbData as usize))
+            {
                 return LRESULT(0);
             }
-            let bytes = unsafe {
-                std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize)
-            };
+            let bytes =
+                unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize) };
             let mut accepted_add = false;
             if cds.dwData == DW_NOTIFY_ICON {
-                let Some(pkt) = parse_notify_icon(bytes) else { return LRESULT(0) };
-                let Some(owner) = window_pid(pkt.hwnd) else { return LRESULT(0) };
+                let Some(pkt) = parse_notify_icon(bytes) else {
+                    return LRESULT(0);
+                };
+                let Some(owner) = window_pid(pkt.hwnd) else {
+                    return LRESULT(0);
+                };
                 // wParam is optional and sender-supplied. It can disprove a match,
                 // but it cannot authenticate a process. Keep Windows' default UIPI filter.
                 if wparam.0 != 0 && window_pid(wparam.0 as isize) != Some(owner) {
@@ -295,13 +305,22 @@ unsafe extern "system" fn tray_proxy_wndproc(
             if let Some(explorer) = find_explorer_primary_tray() {
                 unsafe {
                     let _ = SendMessageTimeoutW(
-                        explorer, WM_COPYDATA, wparam, lparam, SMTO_ABORTIFHUNG, 3000,
+                        explorer,
+                        WM_COPYDATA,
+                        wparam,
+                        lparam,
+                        SMTO_ABORTIFHUNG,
+                        3000,
                         Some(&mut reply),
                     );
                 }
             }
             // Explorer may already know this icon after a TaskbarCreated broadcast.
-            if accepted_add && reply == 0 { LRESULT(1) } else { LRESULT(reply as isize) }
+            if accepted_add && reply == 0 {
+                LRESULT(1)
+            } else {
+                LRESULT(reply as isize)
+            }
         }
         WM_TIMER => {
             if wparam.0 == TIMER_SWEEP {
@@ -412,7 +431,9 @@ impl TrayHost {
                     let _ = SetTimer(Some(hwnd), TIMER_INITIAL_BROADCAST, 350, None);
 
                     let mut msg = MSG::default();
-                    while run_bg.load(Ordering::Relaxed) && GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while run_bg.load(Ordering::Relaxed)
+                        && GetMessageW(&mut msg, None, 0, 0).as_bool()
+                    {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -469,7 +490,8 @@ impl TrayHost {
                 return;
             }
             let _ = AllowSetForegroundWindow(entry.owner_pid);
-            let callbacks = build_click_callbacks(entry.uid, entry.version, click, cursor_x, cursor_y);
+            let callbacks =
+                build_click_callbacks(entry.uid, entry.version, click, cursor_x, cursor_y);
             for cb in callbacks {
                 let _ = SendNotifyMessageW(hwnd, cb_msg, WPARAM(cb.wparam), LPARAM(cb.lparam));
             }
@@ -482,7 +504,12 @@ impl Drop for TrayHost {
         self.running.store(false, Ordering::Relaxed);
         if let Some(h) = *self.proxy_hwnd.lock() {
             unsafe {
-                let _ = PostMessageW(Some(HWND(h as *mut c_void)), 0x0010 /* WM_CLOSE */, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(HWND(h as *mut c_void)),
+                    0x0010, /* WM_CLOSE */
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
         if let Some(t) = self.thread.take() {
@@ -527,8 +554,16 @@ mod tests {
     fn tray_guid_cannot_switch_window_or_process() {
         let shared = TrayShared::default();
         let mut pkt = NotifyIconPacket {
-            action: Nim::Add, hwnd: 1, uid: 2, flags: 0, callback_message: Some(0x8001),
-            hicon: None, tip: None, hidden: None, version: None, guid: Some([3; 16]),
+            action: Nim::Add,
+            hwnd: 1,
+            uid: 2,
+            flags: 0,
+            callback_message: Some(0x8001),
+            hicon: None,
+            tip: None,
+            hidden: None,
+            version: None,
+            guid: Some([3; 16]),
         };
         assert!(!shared.apply_packet(pkt.clone(), 0));
         assert!(shared.apply_packet(pkt.clone(), 10));

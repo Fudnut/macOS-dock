@@ -152,14 +152,13 @@ impl GlassPill {
         sheen.SetEndPoint(s_end)?;
         let sheen_alpha = if light_theme { 86 } else { 42 };
         let stops = sheen.ColorStops()?;
-        stops.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(
-            0.0,
-            rgba(255, 255, 255, sheen_alpha),
-        )?)?;
-        stops.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(
-            0.22,
-            rgba(255, 255, 255, 0),
-        )?)?;
+        stops.Append(
+            &compositor
+                .CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, sheen_alpha))?,
+        )?;
+        stops.Append(
+            &compositor.CreateColorGradientStopWithOffsetAndColor(0.22, rgba(255, 255, 255, 0))?,
+        )?;
         let sheen_sprite = compositor.CreateSpriteVisual()?;
         sheen_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
         sheen_sprite.SetBrush(&sheen)?;
@@ -174,15 +173,32 @@ impl GlassPill {
             brush.SetEndPoint(e0)?;
             let peak = if light_theme { 34 } else { 20 };
             let st = brush.ColorStops()?;
-            st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, 0))?)?;
-            st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(0.38, rgba(255, 255, 255, 0))?)?;
-            st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(0.50, rgba(255, 255, 255, peak))?)?;
-            st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(0.62, rgba(255, 255, 255, 0))?)?;
-            st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(1.0, rgba(255, 255, 255, 0))?)?;
+            st.Append(
+                &compositor
+                    .CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, 0))?,
+            )?;
+            st.Append(
+                &compositor
+                    .CreateColorGradientStopWithOffsetAndColor(0.38, rgba(255, 255, 255, 0))?,
+            )?;
+            st.Append(
+                &compositor
+                    .CreateColorGradientStopWithOffsetAndColor(0.50, rgba(255, 255, 255, peak))?,
+            )?;
+            st.Append(
+                &compositor
+                    .CreateColorGradientStopWithOffsetAndColor(0.62, rgba(255, 255, 255, 0))?,
+            )?;
+            st.Append(
+                &compositor
+                    .CreateColorGradientStopWithOffsetAndColor(1.0, rgba(255, 255, 255, 0))?,
+            )?;
             sweep_sprite.SetBrush(&brush)?;
             glass.Children()?.InsertAtTop(&sweep_sprite)?;
 
-            let dur = TimeSpan { Duration: 54_000_000 };
+            let dur = TimeSpan {
+                Duration: 54_000_000,
+            };
             let anim_s = compositor.CreateVector2KeyFrameAnimation()?;
             anim_s.InsertKeyFrame(0.0, s0)?;
             anim_s.InsertKeyFrame(1.0, s1)?;
@@ -214,15 +230,18 @@ impl GlassPill {
         };
         let rstops = rim_brush.ColorStops()?;
         for (at, a) in [0.0, 0.35, 0.65, 1.0].into_iter().zip(rim_alphas) {
-            rstops.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(
-                at,
-                rgba(255, 255, 255, a),
-            )?)?;
+            rstops.Append(
+                &compositor
+                    .CreateColorGradientStopWithOffsetAndColor(at, rgba(255, 255, 255, a))?,
+            )?;
         }
 
         let rim_geom = compositor.CreateRoundedRectangleGeometry()?;
         rim_geom.SetOffset(v2(stroke * 0.5, stroke * 0.5))?;
-        rim_geom.SetCornerRadius(v2((radius - stroke * 0.5).max(0.0), (radius - stroke * 0.5).max(0.0)))?;
+        rim_geom.SetCornerRadius(v2(
+            (radius - stroke * 0.5).max(0.0),
+            (radius - stroke * 0.5).max(0.0),
+        ))?;
         let rim_shape = compositor.CreateSpriteShapeWithGeometry(&rim_geom)?;
         rim_shape.SetStrokeBrush(&rim_brush)?;
         rim_shape.SetStrokeThickness(stroke)?;
@@ -230,7 +249,10 @@ impl GlassPill {
         let bevel_inset = stroke + 0.75;
         let bevel_geom = compositor.CreateRoundedRectangleGeometry()?;
         bevel_geom.SetOffset(v2(bevel_inset, bevel_inset))?;
-        bevel_geom.SetCornerRadius(v2((radius - bevel_inset).max(0.0), (radius - bevel_inset).max(0.0)))?;
+        bevel_geom.SetCornerRadius(v2(
+            (radius - bevel_inset).max(0.0),
+            (radius - bevel_inset).max(0.0),
+        ))?;
         let bevel_shape = compositor.CreateSpriteShapeWithGeometry(&bevel_geom)?;
         let bevel_color = if light_theme {
             rgba(0, 0, 0, 26)
@@ -681,7 +703,8 @@ impl DockRenderer {
 
             let res = (|| -> Result<()> {
                 let s = side as f32;
-                let shadow_brush = dc.CreateSolidColorBrush(&d2d_rgba(0.0, 0.0, 0.0, 0.24), None)?;
+                let shadow_brush =
+                    dc.CreateSolidColorBrush(&d2d_rgba(0.0, 0.0, 0.0, 0.24), None)?;
                 dc.FillEllipse(
                     &D2D1_ELLIPSE {
                         point: v2(s * 0.5, s * 0.94),
@@ -993,7 +1016,10 @@ impl DockRenderer {
         if self.caption_key.as_ref() != Some(&key) {
             let wtext: Vec<u16> = display.encode_utf16().collect();
             let fmt = create_text_format(&self.dwrite, 12.0 * s, true)?;
-            let layout = unsafe { self.dwrite.CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)? };
+            let layout = unsafe {
+                self.dwrite
+                    .CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)?
+            };
             let mut metrics = DWRITE_TEXT_METRICS::default();
             unsafe { layout.GetMetrics(&mut metrics)? };
 
@@ -1174,7 +1200,12 @@ impl DockRenderer {
             let r = if let Some((di, dx, dy)) = f.dragging_slot
                 && di == idx
             {
-                RectF::new(dx - slot.rect.w * 0.5, dy - slot.rect.h * 0.5, slot.rect.w, slot.rect.h)
+                RectF::new(
+                    dx - slot.rect.w * 0.5,
+                    dy - slot.rect.h * 0.5,
+                    slot.rect.w,
+                    slot.rect.h,
+                )
             } else {
                 slot.rect
             };
@@ -1286,14 +1317,24 @@ fn section_divider_rect(
         } else {
             section_box.y - gap
         };
-        RectF::new(pill.x + 12.0 * s, y - 0.5 * s, (pill.w - 24.0 * s).max(2.0), 1.0 * s)
+        RectF::new(
+            pill.x + 12.0 * s,
+            y - 0.5 * s,
+            (pill.w - 24.0 * s).max(2.0),
+            1.0 * s,
+        )
     } else {
         let x = if after {
             section_box.right() + gap
         } else {
             section_box.x - gap
         };
-        RectF::new(x - 0.5 * s, pill.y + 12.0 * s, 1.0 * s, (pill.h - 24.0 * s).max(2.0))
+        RectF::new(
+            x - 0.5 * s,
+            pill.y + 12.0 * s,
+            1.0 * s,
+            (pill.h - 24.0 * s).max(2.0),
+        )
     }
 }
 
@@ -1427,7 +1468,12 @@ unsafe fn draw_windows_logo(
     let x0 = rc.center_x() - sz * 0.5;
     let y0 = rc.center_y() - sz * 0.5;
     let cr = 1.5 * s;
-    for (gx, gy) in [(0.0, 0.0), (pane + gap, 0.0), (0.0, pane + gap), (pane + gap, pane + gap)] {
+    for (gx, gy) in [
+        (0.0, 0.0),
+        (pane + gap, 0.0),
+        (0.0, pane + gap),
+        (pane + gap, pane + gap),
+    ] {
         let rr = D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: x0 + gx,
@@ -1486,8 +1532,20 @@ unsafe fn draw_chevron_glyph(
     let d = 3.5 * s;
     let dir = if edge == DockEdge::Top { 1.0 } else { -1.0 };
     unsafe {
-        dc.DrawLine(v2(cx - d, cy - dir * d * 0.5), v2(cx, cy + dir * d * 0.5), brush, 1.5 * s, None);
-        dc.DrawLine(v2(cx, cy + dir * d * 0.5), v2(cx + d, cy - dir * d * 0.5), brush, 1.5 * s, None);
+        dc.DrawLine(
+            v2(cx - d, cy - dir * d * 0.5),
+            v2(cx, cy + dir * d * 0.5),
+            brush,
+            1.5 * s,
+            None,
+        );
+        dc.DrawLine(
+            v2(cx, cy + dir * d * 0.5),
+            v2(cx + d, cy - dir * d * 0.5),
+            brush,
+            1.5 * s,
+            None,
+        );
     }
 }
 
@@ -1509,16 +1567,58 @@ unsafe fn draw_volume_glyph(
     };
     unsafe {
         dc.FillRectangle(&body, brush);
-        dc.DrawLine(v2(cx - 3.5 * s, cy - 3.0 * s), v2(cx + 0.5 * s, cy - 6.0 * s), brush, 1.6 * s, None);
-        dc.DrawLine(v2(cx + 0.5 * s, cy - 6.0 * s), v2(cx + 0.5 * s, cy + 6.0 * s), brush, 1.6 * s, None);
-        dc.DrawLine(v2(cx + 0.5 * s, cy + 6.0 * s), v2(cx - 3.5 * s, cy + 3.0 * s), brush, 1.6 * s, None);
+        dc.DrawLine(
+            v2(cx - 3.5 * s, cy - 3.0 * s),
+            v2(cx + 0.5 * s, cy - 6.0 * s),
+            brush,
+            1.6 * s,
+            None,
+        );
+        dc.DrawLine(
+            v2(cx + 0.5 * s, cy - 6.0 * s),
+            v2(cx + 0.5 * s, cy + 6.0 * s),
+            brush,
+            1.6 * s,
+            None,
+        );
+        dc.DrawLine(
+            v2(cx + 0.5 * s, cy + 6.0 * s),
+            v2(cx - 3.5 * s, cy + 3.0 * s),
+            brush,
+            1.6 * s,
+            None,
+        );
         if muted || volume == 0 {
-            dc.DrawLine(v2(cx + 3.0 * s, cy - 3.0 * s), v2(cx + 7.5 * s, cy + 3.0 * s), brush, 1.5 * s, None);
-            dc.DrawLine(v2(cx + 7.5 * s, cy - 3.0 * s), v2(cx + 3.0 * s, cy + 3.0 * s), brush, 1.5 * s, None);
+            dc.DrawLine(
+                v2(cx + 3.0 * s, cy - 3.0 * s),
+                v2(cx + 7.5 * s, cy + 3.0 * s),
+                brush,
+                1.5 * s,
+                None,
+            );
+            dc.DrawLine(
+                v2(cx + 7.5 * s, cy - 3.0 * s),
+                v2(cx + 3.0 * s, cy + 3.0 * s),
+                brush,
+                1.5 * s,
+                None,
+            );
         } else {
-            dc.DrawLine(v2(cx + 3.5 * s, cy - 2.5 * s), v2(cx + 3.5 * s, cy + 2.5 * s), brush, 1.5 * s, None);
+            dc.DrawLine(
+                v2(cx + 3.5 * s, cy - 2.5 * s),
+                v2(cx + 3.5 * s, cy + 2.5 * s),
+                brush,
+                1.5 * s,
+                None,
+            );
             if volume >= 50 {
-                dc.DrawLine(v2(cx + 6.5 * s, cy - 4.8 * s), v2(cx + 6.5 * s, cy + 4.8 * s), brush, 1.5 * s, None);
+                dc.DrawLine(
+                    v2(cx + 6.5 * s, cy - 4.8 * s),
+                    v2(cx + 6.5 * s, cy + 4.8 * s),
+                    brush,
+                    1.5 * s,
+                    None,
+                );
             }
         }
     }
@@ -1551,7 +1651,13 @@ unsafe fn draw_network_glyph(
             dc.FillRoundedRectangle(&bar, b);
         }
         if !online {
-            dc.DrawLine(v2(cx - 6.0 * s, cy - 6.0 * s), v2(cx + 6.0 * s, cy + 6.0 * s), ink, 1.5 * s, None);
+            dc.DrawLine(
+                v2(cx - 6.0 * s, cy - 6.0 * s),
+                v2(cx + 6.0 * s, cy + 6.0 * s),
+                ink,
+                1.5 * s,
+                None,
+            );
         }
     }
 }
@@ -1714,7 +1820,11 @@ mod tests {
         let mut renderer = DockRenderer::new(hwnd, false, DockEdge::Bottom, 18.0, true)?;
         let status = SystemStatus::default();
         for edge in DockEdge::ALL {
-            let (w, h) = if edge.is_vertical() { (160, 640) } else { (640, 160) };
+            let (w, h) = if edge.is_vertical() {
+                (160, 640)
+            } else {
+                (640, 160)
+            };
             let lp = Some(RectF::new(10.0, 90.0, 80.0, 56.0));
             let rp = Some(RectF::new(470.0, 90.0, 160.0, 56.0));
             let frame = FrameDraw {

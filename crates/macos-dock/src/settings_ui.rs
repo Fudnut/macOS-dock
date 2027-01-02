@@ -23,10 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_GROUPBOX,
     BS_PUSHBUTTON, CreateWindowExW, DefWindowProcW, DestroyWindow, GetDlgItem, HMENU, IDC_ARROW,
     IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SW_SHOW, SendMessageW, SetWindowTextW,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL,
-    WM_SETFONT, WNDCLASSW, WS_CAPTION, WS_CHILD, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP,
-    WS_VISIBLE,
+    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DESTROY, WM_HSCROLL, WM_SETFONT, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -242,15 +241,23 @@ unsafe extern "system" fn settings_wndproc(
                         as f32
                 };
                 let rad = unsafe {
-                    SendMessageW(st.slider_radius, TBM_GETPOS, Some(WPARAM(0)), Some(LPARAM(0))).0
-                        as f32
+                    SendMessageW(
+                        st.slider_radius,
+                        TBM_GETPOS,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(0)),
+                    )
+                    .0 as f32
                 };
                 st.config.icon_size = icon.clamp(32.0, 72.0);
                 st.config.edge_gap = gap.clamp(0.0, 16.0);
                 st.config.corner_radius = rad.clamp(8.0, 28.0);
                 let t1 = to_wide(&format!("Icon Size: {} px", st.config.icon_size as i32));
                 let t2 = to_wide(&format!("Edge Gap: {} px", st.config.edge_gap as i32));
-                let t3 = to_wide(&format!("Corner Radius: {} px", st.config.corner_radius as i32));
+                let t3 = to_wide(&format!(
+                    "Corner Radius: {} px",
+                    st.config.corner_radius as i32
+                ));
                 unsafe {
                     let _ = SetWindowTextW(st.lbl_icon, PCWSTR(t1.as_ptr()));
                     let _ = SetWindowTextW(st.lbl_gap, PCWSTR(t2.as_ptr()));
@@ -354,7 +361,10 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
             (220, 140)
         };
 
-        let title_w = to_wide(&format!("macOS Dock Settings — v{}", env!("CARGO_PKG_VERSION")));
+        let title_w = to_wide(&format!(
+            "macOS Dock Settings — v{}",
+            env!("CARGO_PKG_VERSION")
+        ));
         // Create hidden first so controls & SETTINGS_STATE are fully ready before first paint!
         let Ok(hwnd) = CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -451,61 +461,331 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
         };
 
         // --- Screen Position Group ---
-        make_ctrl("BUTTON", "Screen Position", WINDOW_STYLE(BS_GROUPBOX as u32), 16, 12, 488, 60, 0, true);
-        let r_top = make_ctrl("BUTTON", "Top", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 34, 36, 96, 24, ID_EDGE_TOP, false);
-        let r_bot = make_ctrl("BUTTON", "Bottom", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32), 152, 36, 100, 24, ID_EDGE_BOTTOM, false);
-        let r_left = make_ctrl("BUTTON", "Left", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32), 278, 36, 96, 24, ID_EDGE_LEFT, false);
-        let r_right = make_ctrl("BUTTON", "Right", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32), 394, 36, 96, 24, ID_EDGE_RIGHT, false);
+        make_ctrl(
+            "BUTTON",
+            "Screen Position",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            16,
+            12,
+            488,
+            60,
+            0,
+            true,
+        );
+        let r_top = make_ctrl(
+            "BUTTON",
+            "Top",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP,
+            34,
+            36,
+            96,
+            24,
+            ID_EDGE_TOP,
+            false,
+        );
+        let r_bot = make_ctrl(
+            "BUTTON",
+            "Bottom",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+            152,
+            36,
+            100,
+            24,
+            ID_EDGE_BOTTOM,
+            false,
+        );
+        let r_left = make_ctrl(
+            "BUTTON",
+            "Left",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+            278,
+            36,
+            96,
+            24,
+            ID_EDGE_LEFT,
+            false,
+        );
+        let r_right = make_ctrl(
+            "BUTTON",
+            "Right",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+            394,
+            36,
+            96,
+            24,
+            ID_EDGE_RIGHT,
+            false,
+        );
         set_checked(r_top, config.edge == DockEdge::Top);
         set_checked(r_bot, config.edge == DockEdge::Bottom);
         set_checked(r_left, config.edge == DockEdge::Left);
         set_checked(r_right, config.edge == DockEdge::Right);
 
         // --- Layout Style & Magnification ---
-        make_ctrl("BUTTON", "Layout Style", WINDOW_STYLE(BS_GROUPBOX as u32), 16, 82, 238, 76, 0, true);
-        let r_uni = make_ctrl("BUTTON", "Unified Pill (macOS)", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 32, 106, 206, 22, ID_STYLE_UNIFIED, false);
-        let r_isl = make_ctrl("BUTTON", "3 Floating Islands", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32), 32, 130, 206, 22, ID_STYLE_ISLANDS, false);
+        make_ctrl(
+            "BUTTON",
+            "Layout Style",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            16,
+            82,
+            238,
+            76,
+            0,
+            true,
+        );
+        let r_uni = make_ctrl(
+            "BUTTON",
+            "Unified Pill (macOS)",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP,
+            32,
+            106,
+            206,
+            22,
+            ID_STYLE_UNIFIED,
+            false,
+        );
+        let r_isl = make_ctrl(
+            "BUTTON",
+            "3 Floating Islands",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+            32,
+            130,
+            206,
+            22,
+            ID_STYLE_ISLANDS,
+            false,
+        );
         set_checked(r_uni, config.style == DockStyle::Unified);
         set_checked(r_isl, config.style == DockStyle::Islands);
 
-        make_ctrl("BUTTON", "Magnification", WINDOW_STYLE(BS_GROUPBOX as u32), 266, 82, 238, 76, 0, true);
-        let r_m0 = make_ctrl("BUTTON", "Off", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP, 282, 106, 68, 22, ID_MAG_OFF, false);
-        let r_m1 = make_ctrl("BUTTON", "Subtle", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32), 358, 106, 96, 22, ID_MAG_SUBTLE, false);
-        let r_m2 = make_ctrl("BUTTON", "Full (macOS)", WINDOW_STYLE(BS_AUTORADIOBUTTON as u32), 282, 130, 160, 22, ID_MAG_FULL, false);
+        make_ctrl(
+            "BUTTON",
+            "Magnification",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            266,
+            82,
+            238,
+            76,
+            0,
+            true,
+        );
+        let r_m0 = make_ctrl(
+            "BUTTON",
+            "Off",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32) | WS_GROUP | WS_TABSTOP,
+            282,
+            106,
+            68,
+            22,
+            ID_MAG_OFF,
+            false,
+        );
+        let r_m1 = make_ctrl(
+            "BUTTON",
+            "Subtle",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+            358,
+            106,
+            96,
+            22,
+            ID_MAG_SUBTLE,
+            false,
+        );
+        let r_m2 = make_ctrl(
+            "BUTTON",
+            "Full (macOS)",
+            WINDOW_STYLE(BS_AUTORADIOBUTTON as u32),
+            282,
+            130,
+            160,
+            22,
+            ID_MAG_FULL,
+            false,
+        );
         set_checked(r_m0, config.magnification == MagnifyStrength::Off);
         set_checked(r_m1, config.magnification == MagnifyStrength::Subtle);
         set_checked(r_m2, config.magnification == MagnifyStrength::Full);
 
         // --- Sliders (clean TBS_NOTICKS with OPAQUE background brush) ---
-        let lbl_icon = make_ctrl("STATIC", &format!("Icon Size: {} px", config.icon_size as i32), WINDOW_STYLE(0), 20, 174, 176, 22, ID_LBL_ICON, false);
-        let slider_icon = make_ctrl("msctls_trackbar32", "", WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP, 204, 168, 300, 30, ID_SLIDER_ICON, false);
-        let _ = SendMessageW(slider_icon, TBM_SETRANGE, Some(WPARAM(1)), Some(LPARAM((32 | (72 << 16)) as isize)));
-        let _ = SendMessageW(slider_icon, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(config.icon_size as isize)));
+        let lbl_icon = make_ctrl(
+            "STATIC",
+            &format!("Icon Size: {} px", config.icon_size as i32),
+            WINDOW_STYLE(0),
+            20,
+            174,
+            176,
+            22,
+            ID_LBL_ICON,
+            false,
+        );
+        let slider_icon = make_ctrl(
+            "msctls_trackbar32",
+            "",
+            WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP,
+            204,
+            168,
+            300,
+            30,
+            ID_SLIDER_ICON,
+            false,
+        );
+        let _ = SendMessageW(
+            slider_icon,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM((32 | (72 << 16)) as isize)),
+        );
+        let _ = SendMessageW(
+            slider_icon,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(config.icon_size as isize)),
+        );
 
-        let lbl_gap = make_ctrl("STATIC", &format!("Edge Gap: {} px", config.edge_gap as i32), WINDOW_STYLE(0), 20, 208, 176, 22, ID_LBL_GAP, false);
-        let slider_gap = make_ctrl("msctls_trackbar32", "", WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP, 204, 202, 300, 30, ID_SLIDER_GAP, false);
-        let _ = SendMessageW(slider_gap, TBM_SETRANGE, Some(WPARAM(1)), Some(LPARAM((16 << 16) as isize)));
-        let _ = SendMessageW(slider_gap, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(config.edge_gap as isize)));
+        let lbl_gap = make_ctrl(
+            "STATIC",
+            &format!("Edge Gap: {} px", config.edge_gap as i32),
+            WINDOW_STYLE(0),
+            20,
+            208,
+            176,
+            22,
+            ID_LBL_GAP,
+            false,
+        );
+        let slider_gap = make_ctrl(
+            "msctls_trackbar32",
+            "",
+            WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP,
+            204,
+            202,
+            300,
+            30,
+            ID_SLIDER_GAP,
+            false,
+        );
+        let _ = SendMessageW(
+            slider_gap,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM((16 << 16) as isize)),
+        );
+        let _ = SendMessageW(
+            slider_gap,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(config.edge_gap as isize)),
+        );
 
-        let lbl_radius = make_ctrl("STATIC", &format!("Corner Radius: {} px", config.corner_radius as i32), WINDOW_STYLE(0), 20, 242, 176, 22, ID_LBL_RADIUS, false);
-        let slider_radius = make_ctrl("msctls_trackbar32", "", WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP, 204, 236, 300, 30, ID_SLIDER_RADIUS, false);
-        let _ = SendMessageW(slider_radius, TBM_SETRANGE, Some(WPARAM(1)), Some(LPARAM((8 | (28 << 16)) as isize)));
-        let _ = SendMessageW(slider_radius, TBM_SETPOS, Some(WPARAM(1)), Some(LPARAM(config.corner_radius as isize)));
+        let lbl_radius = make_ctrl(
+            "STATIC",
+            &format!("Corner Radius: {} px", config.corner_radius as i32),
+            WINDOW_STYLE(0),
+            20,
+            242,
+            176,
+            22,
+            ID_LBL_RADIUS,
+            false,
+        );
+        let slider_radius = make_ctrl(
+            "msctls_trackbar32",
+            "",
+            WINDOW_STYLE(TBS_HORZ | TBS_NOTICKS) | WS_TABSTOP,
+            204,
+            236,
+            300,
+            30,
+            ID_SLIDER_RADIUS,
+            false,
+        );
+        let _ = SendMessageW(
+            slider_radius,
+            TBM_SETRANGE,
+            Some(WPARAM(1)),
+            Some(LPARAM((8 | (28 << 16)) as isize)),
+        );
+        let _ = SendMessageW(
+            slider_radius,
+            TBM_SETPOS,
+            Some(WPARAM(1)),
+            Some(LPARAM(config.corner_radius as isize)),
+        );
 
         // --- Behavior & Windows 11 Integration (full-width rows, zero truncation!) ---
-        make_ctrl("BUTTON", "Behavior && Windows 11 Integration", WINDOW_STYLE(BS_GROUPBOX as u32), 16, 276, 488, 274, 0, true);
+        make_ctrl(
+            "BUTTON",
+            "Behavior && Windows 11 Integration",
+            WINDOW_STYLE(BS_GROUPBOX as u32),
+            16,
+            276,
+            488,
+            274,
+            0,
+            true,
+        );
         let full_checks: &[(usize, &str, bool, i32)] = &[
-            (ID_CHK_HIDE_TASKBAR, "Hide Windows 11 taskbar (with crash guard)", config.hide_windows_taskbar, 302),
-            (ID_CHK_RESERVE, "Reserve screen space along dock edge", config.reserve_space, 328),
-            (ID_CHK_AUTOHIDE, "Auto-hide dock (reveal when cursor hits edge)", config.auto_hide, 354),
-            (ID_CHK_FULLSCREEN, "Hide automatically in fullscreen apps/games", config.hide_on_fullscreen, 380),
-            (ID_CHK_START_SEARCH, "Show Start && Search buttons", config.show_start_search, 406),
-            (ID_CHK_TRAY_CLOCK, "Show System Tray, Volume, Network && Clock", config.show_tray_and_clock, 432),
-            (ID_CHK_PLACES, "Show Downloads && Recycle Bin shortcuts", config.show_places, 458),
-            (ID_CHK_PREVIEWS, "Show live window hover previews", config.show_hover_previews, 484),
+            (
+                ID_CHK_HIDE_TASKBAR,
+                "Hide Windows 11 taskbar (with crash guard)",
+                config.hide_windows_taskbar,
+                302,
+            ),
+            (
+                ID_CHK_RESERVE,
+                "Reserve screen space along dock edge",
+                config.reserve_space,
+                328,
+            ),
+            (
+                ID_CHK_AUTOHIDE,
+                "Auto-hide dock (reveal when cursor hits edge)",
+                config.auto_hide,
+                354,
+            ),
+            (
+                ID_CHK_FULLSCREEN,
+                "Hide automatically in fullscreen apps/games",
+                config.hide_on_fullscreen,
+                380,
+            ),
+            (
+                ID_CHK_START_SEARCH,
+                "Show Start && Search buttons",
+                config.show_start_search,
+                406,
+            ),
+            (
+                ID_CHK_TRAY_CLOCK,
+                "Show System Tray, Volume, Network && Clock",
+                config.show_tray_and_clock,
+                432,
+            ),
+            (
+                ID_CHK_PLACES,
+                "Show Downloads && Recycle Bin shortcuts",
+                config.show_places,
+                458,
+            ),
+            (
+                ID_CHK_PREVIEWS,
+                "Show live window hover previews",
+                config.show_hover_previews,
+                484,
+            ),
         ];
         for &(id, label, on, y) in full_checks {
-            let c = make_ctrl("BUTTON", label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP, 32, y, 458, 22, id, false);
+            let c = make_ctrl(
+                "BUTTON",
+                label,
+                WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                32,
+                y,
+                458,
+                22,
+                id,
+                false,
+            );
             set_checked(c, on);
         }
 
@@ -513,16 +793,52 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
         let row_checks: &[(usize, &str, bool, i32, i32)] = &[
             (ID_CHK_CLOCK_24H, "24-hour clock", config.clock_24h, 32, 148),
             (ID_CHK_SHIMMER, "Glass shimmer", config.shimmer, 192, 148),
-            (ID_CHK_STARTUP, "Start on login", config.start_with_windows, 352, 142),
+            (
+                ID_CHK_STARTUP,
+                "Start on login",
+                config.start_with_windows,
+                352,
+                142,
+            ),
         ];
         for &(id, label, on, x, w_) in row_checks {
-            let c = make_ctrl("BUTTON", label, WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP, x, 514, w_, 22, id, false);
+            let c = make_ctrl(
+                "BUTTON",
+                label,
+                WINDOW_STYLE(BS_AUTOCHECKBOX as u32) | WS_TABSTOP,
+                x,
+                514,
+                w_,
+                22,
+                id,
+                false,
+            );
             set_checked(c, on);
         }
 
         // --- Action Buttons ---
-        make_ctrl("BUTTON", "Re-import Windows Taskbar Pins", WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, 16, 562, 238, 34, ID_BTN_REIMPORT, false);
-        make_ctrl("BUTTON", "Restore Taskbar && Quit", WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP, 266, 562, 238, 34, ID_BTN_QUIT, false);
+        make_ctrl(
+            "BUTTON",
+            "Re-import Windows Taskbar Pins",
+            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+            16,
+            562,
+            238,
+            34,
+            ID_BTN_REIMPORT,
+            false,
+        );
+        make_ctrl(
+            "BUTTON",
+            "Restore Taskbar && Quit",
+            WINDOW_STYLE(BS_PUSHBUTTON as u32) | WS_TABSTOP,
+            266,
+            562,
+            238,
+            34,
+            ID_BTN_QUIT,
+            false,
+        );
 
         // --- Version & Build Footer ---
         let ver_text = format!(
@@ -531,7 +847,17 @@ pub fn open_settings_window(dock_hwnd: HWND, config: &DockConfig, light_theme: b
             env!("DOCK_BUILD_LABEL")
         );
         // SS_CENTER = 0x0001
-        make_ctrl("STATIC", &ver_text, WINDOW_STYLE(0x0001), 16, 606, 488, 20, 0, false);
+        make_ctrl(
+            "STATIC",
+            &ver_text,
+            WINDOW_STYLE(0x0001),
+            16,
+            606,
+            488,
+            20,
+            0,
+            false,
+        );
 
         SETTINGS_STATE.with(|s| {
             *s.borrow_mut() = Some(SettingsWindowState {

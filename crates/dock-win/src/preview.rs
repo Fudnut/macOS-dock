@@ -18,17 +18,17 @@ use windows::Win32::Graphics::Dwm::{
     DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE,
-    DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, HGDIOBJ, InvalidateRect,
-    PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    BeginPaint, CreateFontW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
+    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HWND_TOPMOST, IDC_ARROW,
     IsWindowVisible, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, w};
 
@@ -186,11 +186,27 @@ unsafe extern "system" fn preview_wndproc(
                     let Ok(st) = s.try_borrow() else {
                         return;
                     };
-                    let bg_rgb = if st.light_theme { 0x00F3F3F3 } else { 0x00242220 };
-                    let card_rgb = if st.light_theme { 0x00FFFFFF } else { 0x002E2C2A };
-                    let card_hover_rgb = if st.light_theme { 0x00EAEAEA } else { 0x003D3A37 };
+                    let bg_rgb = if st.light_theme {
+                        0x00F3F3F3
+                    } else {
+                        0x00242220
+                    };
+                    let card_rgb = if st.light_theme {
+                        0x00FFFFFF
+                    } else {
+                        0x002E2C2A
+                    };
+                    let card_hover_rgb = if st.light_theme {
+                        0x00EAEAEA
+                    } else {
+                        0x003D3A37
+                    };
                     let close_hover_rgb = 0x003A3AE0; // red in BGR
-                    let fg_rgb = if st.light_theme { 0x001A1A1A } else { 0x00F2F2F2 };
+                    let fg_rgb = if st.light_theme {
+                        0x001A1A1A
+                    } else {
+                        0x00F2F2F2
+                    };
 
                     let bg = CreateSolidBrush(COLORREF(bg_rgb));
                     FillRect(hdc, &client, bg);
@@ -248,7 +264,12 @@ unsafe extern "system" fn preview_wndproc(
 
                         let mut x_rc = c.close_rect;
                         let mut x_txt = to_wide("×");
-                        DrawTextW(hdc, &mut x_txt, &mut x_rc, DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER);
+                        DrawTextW(
+                            hdc,
+                            &mut x_txt,
+                            &mut x_rc,
+                            DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER,
+                        );
                     }
 
                     SelectObject(hdc, old_font);

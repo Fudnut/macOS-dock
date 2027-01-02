@@ -267,7 +267,9 @@ pub fn merge_items(
         }
     }
 
-    let mut out: Vec<DockItem> = apps.into_iter().chain(unpinned)
+    let mut out: Vec<DockItem> = apps
+        .into_iter()
+        .chain(unpinned)
         .map(|app| DockItem::App(Box::new(app)))
         .collect();
 
@@ -390,7 +392,9 @@ mod tests {
         assert!(!entry.matches_window(&window));
 
         let explorer = "Microsoft.Windows.Explorer".to_string();
-        entry.kind = PinnedKind::Packaged { aumid: explorer.clone() };
+        entry.kind = PinnedKind::Packaged {
+            aumid: explorer.clone(),
+        };
         entry.aumid = None;
         entry.exe = None;
         window.exe = Some(r"C:\Other\explorer.exe".into());
@@ -450,7 +454,10 @@ mod tests {
             exe: None,
             aumid: None,
         };
-        assert!(matches!(decide_left_click(&app, 0), ClickDecision::Launch(_)));
+        assert!(matches!(
+            decide_left_click(&app, 0),
+            ClickDecision::Launch(_)
+        ));
         app.windows.push(RunningWindow {
             hwnd: 5,
             title: "A".into(),

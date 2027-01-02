@@ -36,9 +36,7 @@ use dock_win::sysinfo::{
 };
 use dock_win::taskbar::TaskbarController;
 use dock_win::tray_host::{TrayHost, TrayIconEntry};
-use dock_win::windows_enum::{
-    foreground_app_hwnd, is_fullscreen_on_monitor, list_running_windows,
-};
+use dock_win::windows_enum::{foreground_app_hwnd, is_fullscreen_on_monitor, list_running_windows};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, DeleteObject, HGDIOBJ, RGN_OR, ScreenToClient, SetWindowRgn,
@@ -429,8 +427,12 @@ impl DockApp {
         let should_reserve =
             self.config.reserve_space && !self.config.auto_hide && !self.fullscreen_active;
         let thickness = self.compute_reserved_thickness();
-        self.appbar
-            .apply(should_reserve, self.monitor.rect, self.config.edge, thickness);
+        self.appbar.apply(
+            should_reserve,
+            self.monitor.rect,
+            self.config.edge,
+            thickness,
+        );
 
         // Re-enforce taskbar hide right after SHAppBarMessage, because Explorer may re-show Shell_TrayWnd on ABM_SETPOS.
         if self.config.hide_windows_taskbar && self.taskbar.is_active() {
@@ -676,21 +678,47 @@ impl DockApp {
         let sep_px = 14.0 * s;
         let rest_mp = rest_surface.middle_pill;
         let rest_mid_origin = match self.config.style {
-            DockStyle::Islands => if vert { rest_mp.y } else { rest_mp.x },
+            DockStyle::Islands => {
+                if vert {
+                    rest_mp.y
+                } else {
+                    rest_mp.x
+                }
+            }
             DockStyle::Unified => {
                 let left_px = rest_left_l * s;
                 if vert {
-                    rest_mp.y + if rest_left_l > 0.0 { left_px + sep_px } else { 0.0 }
+                    rest_mp.y
+                        + if rest_left_l > 0.0 {
+                            left_px + sep_px
+                        } else {
+                            0.0
+                        }
                 } else {
-                    rest_mp.x + if rest_left_l > 0.0 { left_px + sep_px } else { 0.0 }
+                    rest_mp.x
+                        + if rest_left_l > 0.0 {
+                            left_px + sep_px
+                        } else {
+                            0.0
+                        }
                 }
             }
         };
         let rest_avail_mid = match self.config.style {
-            DockStyle::Islands => if vert { rest_mp.h } else { rest_mp.w },
+            DockStyle::Islands => {
+                if vert {
+                    rest_mp.h
+                } else {
+                    rest_mp.w
+                }
+            }
             DockStyle::Unified => {
                 let total = if vert { rest_mp.h } else { rest_mp.w };
-                let l_take = if rest_left_l > 0.0 { rest_left_l * s + sep_px } else { 0.0 };
+                let l_take = if rest_left_l > 0.0 {
+                    rest_left_l * s + sep_px
+                } else {
+                    0.0
+                };
                 let r_take = rest_right_l * s + sep_px;
                 (total - l_take - r_take).max(40.0)
             }
@@ -783,11 +811,21 @@ impl DockApp {
             if vert {
                 let cx = lb.center_x() - btn_sz * 0.5;
                 self.start_btn = Some(RectF::new(cx, lb.y + 6.0 * s, btn_sz, btn_sz));
-                self.search_btn = Some(RectF::new(cx, lb.y + 6.0 * s + btn_sz + 4.0 * s, btn_sz, btn_sz));
+                self.search_btn = Some(RectF::new(
+                    cx,
+                    lb.y + 6.0 * s + btn_sz + 4.0 * s,
+                    btn_sz,
+                    btn_sz,
+                ));
             } else {
                 let cy = lb.center_y() - btn_sz * 0.5;
                 self.start_btn = Some(RectF::new(lb.x + 8.0 * s, cy, btn_sz, btn_sz));
-                self.search_btn = Some(RectF::new(lb.x + 8.0 * s + btn_sz + 4.0 * s, cy, btn_sz, btn_sz));
+                self.search_btn = Some(RectF::new(
+                    lb.x + 8.0 * s + btn_sz + 4.0 * s,
+                    cy,
+                    btn_sz,
+                    btn_sz,
+                ));
             }
         } else {
             self.start_btn = None;
@@ -798,10 +836,20 @@ impl DockApp {
         // Center the strip inside the allocated middle span (important when Unified pill is clamped).
         let mag_mid_px = mag_mid_l * s;
         let avail_mid_px = match self.config.style {
-            DockStyle::Islands => if vert { mp.h } else { mp.w },
+            DockStyle::Islands => {
+                if vert {
+                    mp.h
+                } else {
+                    mp.w
+                }
+            }
             DockStyle::Unified => {
                 let total = if vert { mp.h } else { mp.w };
-                let l_take = if left_l > 0.0 { left_l * s + sep_px } else { 0.0 };
+                let l_take = if left_l > 0.0 {
+                    left_l * s + sep_px
+                } else {
+                    0.0
+                };
                 let r_take = right_l * s + sep_px;
                 (total - l_take - r_take).max(40.0)
             }
@@ -872,10 +920,30 @@ impl DockApp {
             };
             // Hit rect covers both the icon and the band back to the glass edge.
             let hit_rect = match edge {
-                DockEdge::Bottom => RectF::new(rect.x - 3.0 * s, rect.y, rect.w + 6.0 * s, mp.bottom() - rect.y),
-                DockEdge::Top => RectF::new(rect.x - 3.0 * s, mp.y, rect.w + 6.0 * s, rect.bottom() - mp.y),
-                DockEdge::Left => RectF::new(mp.x, rect.y - 3.0 * s, rect.right() - mp.x, rect.h + 6.0 * s),
-                DockEdge::Right => RectF::new(rect.x, rect.y - 3.0 * s, mp.right() - rect.x, rect.h + 6.0 * s),
+                DockEdge::Bottom => RectF::new(
+                    rect.x - 3.0 * s,
+                    rect.y,
+                    rect.w + 6.0 * s,
+                    mp.bottom() - rect.y,
+                ),
+                DockEdge::Top => RectF::new(
+                    rect.x - 3.0 * s,
+                    mp.y,
+                    rect.w + 6.0 * s,
+                    rect.bottom() - mp.y,
+                ),
+                DockEdge::Left => RectF::new(
+                    mp.x,
+                    rect.y - 3.0 * s,
+                    rect.right() - mp.x,
+                    rect.h + 6.0 * s,
+                ),
+                DockEdge::Right => RectF::new(
+                    rect.x,
+                    rect.y - 3.0 * s,
+                    mp.right() - rect.x,
+                    rect.h + 6.0 * s,
+                ),
             };
             let _ = idx;
             self.slots.push(RenderedSlot { rect, hit_rect });
@@ -913,21 +981,30 @@ impl DockApp {
                         y += 6.0 * s;
                     }
                     let btn_w = 26.0 * s;
-                    self.volume_btn = Some(RectF::new(rb.center_x() - btn_w - 1.0 * s, y, btn_w, 24.0 * s));
-                    self.network_btn = Some(RectF::new(rb.center_x() + 1.0 * s, y, btn_w, 24.0 * s));
+                    self.volume_btn = Some(RectF::new(
+                        rb.center_x() - btn_w - 1.0 * s,
+                        y,
+                        btn_w,
+                        24.0 * s,
+                    ));
+                    self.network_btn =
+                        Some(RectF::new(rb.center_x() + 1.0 * s, y, btn_w, 24.0 * s));
                     y += 28.0 * s;
                     self.clock_rect = Some(RectF::new(rb.x + 3.0 * s, y, rb.w - 6.0 * s, 40.0 * s));
                     y += 42.0 * s;
-                    self.settings_btn = Some(RectF::new(rb.center_x() - 12.0 * s, y, 24.0 * s, 24.0 * s));
+                    self.settings_btn =
+                        Some(RectF::new(rb.center_x() - 12.0 * s, y, 24.0 * s, 24.0 * s));
                 } else {
                     let cy = rb.center_y();
                     let mut x = rb.x + 8.0 * s;
                     for _ in 0..visible_tray {
-                        self.tray_rects.push(RectF::new(x, cy - cell * 0.5, cell, cell));
+                        self.tray_rects
+                            .push(RectF::new(x, cy - cell * 0.5, cell, cell));
                         x += cell;
                     }
                     if has_overflow {
-                        self.tray_overflow_btn = Some(RectF::new(x, cy - 11.0 * s, 18.0 * s, 22.0 * s));
+                        self.tray_overflow_btn =
+                            Some(RectF::new(x, cy - 11.0 * s, 18.0 * s, 22.0 * s));
                         x += 20.0 * s;
                     }
                     if visible_tray > 0 {
@@ -996,51 +1073,56 @@ impl DockApp {
         // Build hover caption if pointer hovers an item, tray icon, or button (and popups aren't showing).
         let preview_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
         let tray_popup_vis = self.tray_popup.as_ref().is_some_and(|t| t.is_visible());
-        let hover_caption_owned: Option<(String, RectF)> = if self.drag.as_ref().is_some_and(|d| d.active) || tray_popup_vis {
-            None
-        } else {
-            match self.hovered {
-                Some(HitTarget::Item(idx)) if !preview_vis => {
-                    self.items.get(idx).zip(self.slots.get(idx)).and_then(|(it, sl)| {
-                        let lbl = it.label();
-                        (!lbl.is_empty()).then(|| (lbl.to_string(), sl.rect))
-                    })
-                }
-                Some(HitTarget::TrayIcon(idx)) => self
-                    .tray_icons
-                    .get(idx)
-                    .zip(self.tray_rects.get(idx))
-                    .map(|(t, r)| {
-                        let tip = t.tip.lines().next().unwrap_or("Tray App");
-                        (tip.to_string(), *r)
-                    }),
-                Some(HitTarget::TrayOverflow) => {
-                    self.tray_overflow_btn.map(|r| ("Hidden Tray Icons".into(), r))
-                }
-                Some(HitTarget::StartButton) => self.start_btn.map(|r| ("Start".into(), r)),
-                Some(HitTarget::SearchButton) => self.search_btn.map(|r| ("Search".into(), r)),
-                Some(HitTarget::Volume) => self.volume_btn.map(|r| {
-                    let s = if self.status.muted {
-                        "Volume: Muted (scroll to adjust)".into()
-                    } else {
-                        format!("Volume: {}% (scroll to adjust)", self.status.volume_percent)
-                    };
-                    (s, r)
-                }),
-                Some(HitTarget::Network) => self.network_btn.map(|r| {
-                    (
-                        if self.status.online {
-                            "Network: Connected".into()
+        let hover_caption_owned: Option<(String, RectF)> =
+            if self.drag.as_ref().is_some_and(|d| d.active) || tray_popup_vis {
+                None
+            } else {
+                match self.hovered {
+                    Some(HitTarget::Item(idx)) if !preview_vis => self
+                        .items
+                        .get(idx)
+                        .zip(self.slots.get(idx))
+                        .and_then(|(it, sl)| {
+                            let lbl = it.label();
+                            (!lbl.is_empty()).then(|| (lbl.to_string(), sl.rect))
+                        }),
+                    Some(HitTarget::TrayIcon(idx)) => self
+                        .tray_icons
+                        .get(idx)
+                        .zip(self.tray_rects.get(idx))
+                        .map(|(t, r)| {
+                            let tip = t.tip.lines().next().unwrap_or("Tray App");
+                            (tip.to_string(), *r)
+                        }),
+                    Some(HitTarget::TrayOverflow) => self
+                        .tray_overflow_btn
+                        .map(|r| ("Hidden Tray Icons".into(), r)),
+                    Some(HitTarget::StartButton) => self.start_btn.map(|r| ("Start".into(), r)),
+                    Some(HitTarget::SearchButton) => self.search_btn.map(|r| ("Search".into(), r)),
+                    Some(HitTarget::Volume) => self.volume_btn.map(|r| {
+                        let s = if self.status.muted {
+                            "Volume: Muted (scroll to adjust)".into()
                         } else {
-                            "Network: Offline".into()
-                        },
-                        r,
-                    )
-                }),
-                Some(HitTarget::Settings) => self.settings_btn.map(|r| ("Dock Settings".into(), r)),
-                _ => None,
-            }
-        };
+                            format!("Volume: {}% (scroll to adjust)", self.status.volume_percent)
+                        };
+                        (s, r)
+                    }),
+                    Some(HitTarget::Network) => self.network_btn.map(|r| {
+                        (
+                            if self.status.online {
+                                "Network: Connected".into()
+                            } else {
+                                "Network: Offline".into()
+                            },
+                            r,
+                        )
+                    }),
+                    Some(HitTarget::Settings) => {
+                        self.settings_btn.map(|r| ("Dock Settings".into(), r))
+                    }
+                    _ => None,
+                }
+            };
 
         let dragging_slot = self
             .drag
@@ -1114,7 +1196,9 @@ impl DockApp {
             return Some(HitTarget::SearchButton);
         }
         for (i, slot) in self.slots.iter().enumerate() {
-            if !matches!(self.items.get(i), Some(DockItem::Separator)) && slot.hit_rect.contains(x, y) {
+            if !matches!(self.items.get(i), Some(DockItem::Separator))
+                && slot.hit_rect.contains(x, y)
+            {
                 return Some(HitTarget::Item(i));
             }
         }
@@ -1164,8 +1248,19 @@ impl DockApp {
             let max_y = last.bottom() + halo;
             let in_along = y >= min_y && y <= max_y;
             let in_across = match self.config.edge {
-                DockEdge::Left => x >= mp.x - halo && x <= self.slots.iter().map(|s| s.rect.right()).fold(mp.right(), f32::max) + halo,
-                DockEdge::Right => x <= mp.right() + halo && x >= self.slots.iter().map(|s| s.rect.x).fold(mp.x, f32::min) - halo,
+                DockEdge::Left => {
+                    x >= mp.x - halo
+                        && x <= self
+                            .slots
+                            .iter()
+                            .map(|s| s.rect.right())
+                            .fold(mp.right(), f32::max)
+                            + halo
+                }
+                DockEdge::Right => {
+                    x <= mp.right() + halo
+                        && x >= self.slots.iter().map(|s| s.rect.x).fold(mp.x, f32::min) - halo
+                }
                 _ => false,
             };
             in_along && in_across
@@ -1174,8 +1269,19 @@ impl DockApp {
             let max_x = last.right() + halo;
             let in_along = x >= min_x && x <= max_x;
             let in_across = match self.config.edge {
-                DockEdge::Top => y >= mp.y - halo && y <= self.slots.iter().map(|s| s.rect.bottom()).fold(mp.bottom(), f32::max) + halo,
-                DockEdge::Bottom => y <= mp.bottom() + halo && y >= self.slots.iter().map(|s| s.rect.y).fold(mp.y, f32::min) - halo,
+                DockEdge::Top => {
+                    y >= mp.y - halo
+                        && y <= self
+                            .slots
+                            .iter()
+                            .map(|s| s.rect.bottom())
+                            .fold(mp.bottom(), f32::max)
+                            + halo
+                }
+                DockEdge::Bottom => {
+                    y <= mp.bottom() + halo
+                        && y >= self.slots.iter().map(|s| s.rect.y).fold(mp.y, f32::min) - halo
+                }
                 _ => false,
             };
             in_along && in_across
@@ -1185,7 +1291,8 @@ impl DockApp {
     /// Directly polls the real hardware cursor at 60 fps inside `on_anim_tick` so hover
     /// magnification never stalls on `WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE` windows.
     fn sync_cursor_hover(&mut self) -> bool {
-        if self.fullscreen_active || self.menu_open || self.drag.as_ref().is_some_and(|d| d.active) {
+        if self.fullscreen_active || self.menu_open || self.drag.as_ref().is_some_and(|d| d.active)
+        {
             return false;
         }
         let Some((cx, cy)) = cursor_pos() else {
@@ -1223,7 +1330,8 @@ impl DockApp {
         let mut changed = false;
         if hit.is_some() || over_apps {
             let prev_pt = self.pointer_local;
-            let moved = prev_pt.is_none_or(|(px, py)| (px - lx).abs() > 0.4 || (py - ly).abs() > 0.4);
+            let moved =
+                prev_pt.is_none_or(|(px, py)| (px - lx).abs() > 0.4 || (py - ly).abs() > 0.4);
             self.pointer_local = Some((lx, ly));
             self.pointer_in_dock = true;
             let want_presence = if over_apps { 1.0 } else { 0.0 };
@@ -1656,8 +1764,12 @@ impl DockApp {
             }
             Some(HitTarget::TrayIcon(idx)) => {
                 if let Some(entry) = self.tray_icons.get(idx) {
-                    self.tray_host
-                        .click_icon(entry.key, TrayClick::MiddleClick, screen_x, screen_y);
+                    self.tray_host.click_icon(
+                        entry.key,
+                        TrayClick::MiddleClick,
+                        screen_x,
+                        screen_y,
+                    );
                 }
             }
             _ => {}
@@ -1728,7 +1840,11 @@ impl DockApp {
         }
     }
 
-    fn apply_app_menu_action(&mut self, app: dock_core::model::DockApp, action: Option<AppMenuAction>) {
+    fn apply_app_menu_action(
+        &mut self,
+        app: dock_core::model::DockApp,
+        action: Option<AppMenuAction>,
+    ) {
         self.menu_open = false;
         match action {
             Some(AppMenuAction::OpenOrFocus) => {
@@ -1837,11 +1953,9 @@ impl DockApp {
                     light_theme: self.status.light_theme,
                 });
             }
-            Some(DockMenuAction::QuitAndRestore) => {
-                unsafe {
-                    PostQuitMessage(0);
-                }
-            }
+            Some(DockMenuAction::QuitAndRestore) => unsafe {
+                PostQuitMessage(0);
+            },
             None => {}
         }
 
@@ -1920,7 +2034,8 @@ fn run_pending_menu(pending: PendingMenu) {
             screen_x,
             screen_y,
         } => {
-            let action = show_app_menu(hwnd, &app, edge, can_earlier, can_later, screen_x, screen_y);
+            let action =
+                show_app_menu(hwnd, &app, edge, can_earlier, can_later, screen_x, screen_y);
             APP_CELL.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut()
                     && let Some(dock) = guard.as_mut()
@@ -2039,9 +2154,10 @@ unsafe extern "system" fn dock_wndproc(
                 let _ = ScreenToClient(hwnd, &mut pt);
             }
             let hit = APP_CELL.with(|cell| {
-                cell.try_borrow()
-                    .ok()
-                    .and_then(|g| g.as_ref().and_then(|app| app.hit_test_local(pt.x as f32, pt.y as f32)))
+                cell.try_borrow().ok().and_then(|g| {
+                    g.as_ref()
+                        .and_then(|app| app.hit_test_local(pt.x as f32, pt.y as f32))
+                })
             });
             if hit.is_some() {
                 LRESULT(HTCLIENT as isize)

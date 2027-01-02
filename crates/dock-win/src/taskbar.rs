@@ -13,14 +13,15 @@ use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Once;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use dock_core::config::DockConfig;
 use dock_core::guard_state::{HiddenWindowRecord, ShellStateFile, is_taskbar_class};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FILETIME, GetLastError, HANDLE, HWND, LPARAM, WAIT_OBJECT_0,
+    WPARAM,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_DWORD, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
@@ -28,15 +29,17 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::Threading::{
     CreateEventW, GetProcessTimes, OpenProcess, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent, WaitForMultipleObjects,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, SetEvent,
+    WaitForMultipleObjects,
 };
 use windows::Win32::UI::Shell::{
     ABM_GETSTATE, ABM_SETSTATE, ABS_ALWAYSONTOP, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, GetClassNameW, GetWindowThreadProcessId, HWND_BROADCAST, IsWindowVisible,
-    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos, WM_SETTINGCHANGE,
+    EnumWindows, FindWindowExW, GetClassNameW, GetWindowThreadProcessId, HWND_BROADCAST,
+    IsWindowVisible, SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_HIDEWINDOW, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetWindowPos,
+    WM_SETTINGCHANGE,
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
@@ -144,7 +147,9 @@ pub fn find_explorer_taskbars() -> Vec<ExplorerTaskbarWindow> {
 pub fn find_explorer_primary_tray() -> Option<HWND> {
     // Tray notifications can be frequent. Only query matching top-level windows.
     let mut after = None;
-    while let Ok(hwnd) = unsafe { FindWindowExW(None, after, windows::core::w!("Shell_TrayWnd"), None) } {
+    while let Ok(hwnd) =
+        unsafe { FindWindowExW(None, after, windows::core::w!("Shell_TrayWnd"), None) }
+    {
         let mut pid = 0;
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if runs_windows_explorer(pid) {
@@ -264,11 +269,7 @@ fn set_window_visibility(hwnd: HWND, visible: bool) {
             0,
             0,
             0,
-            flag | SWP_ASYNCWINDOWPOS
-                | SWP_NOMOVE
-                | SWP_NOSIZE
-                | SWP_NOZORDER
-                | SWP_NOACTIVATE,
+            flag | SWP_ASYNCWINDOWPOS | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
 }
@@ -414,7 +415,10 @@ impl TaskbarController {
         };
 
         let mut spawn_result = None;
-        for flags in [CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW] {
+        for flags in [
+            CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
+            CREATE_NO_WINDOW,
+        ] {
             let mut cmd = Command::new(&exe);
             cmd.env("__COMPAT_LAYER", "RunAsInvoker")
                 .args([

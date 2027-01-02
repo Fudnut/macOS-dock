@@ -117,10 +117,26 @@ impl Rect {
             return *self;
         }
         Self {
-            left: if self.left < other.left { self.left } else { other.left },
-            top: if self.top < other.top { self.top } else { other.top },
-            right: if self.right > other.right { self.right } else { other.right },
-            bottom: if self.bottom > other.bottom { self.bottom } else { other.bottom },
+            left: if self.left < other.left {
+                self.left
+            } else {
+                other.left
+            },
+            top: if self.top < other.top {
+                self.top
+            } else {
+                other.top
+            },
+            right: if self.right > other.right {
+                self.right
+            } else {
+                other.right
+            },
+            bottom: if self.bottom > other.bottom {
+                self.bottom
+            } else {
+                other.bottom
+            },
         }
     }
 }
@@ -278,7 +294,8 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
     // Outer window spans the full edge length so 3 floating islands or expanding unified pill never clip.
     // Its thickness = edge_gap + max(main_thick, side_thick) + headroom.
     let win_thick = edge_gap_px + main_thick_px.max(side_thick_px) + headroom_px;
-    let slide_px = ((main_thick_px + edge_gap_px + 12) as f32 * p.hide_progress.clamp(0.0, 1.0)).round() as i32;
+    let slide_px = ((main_thick_px + edge_gap_px + 12) as f32 * p.hide_progress.clamp(0.0, 1.0))
+        .round() as i32;
 
     // Canonical bottom-edge window rect (bottom sits at mon.bottom + slide_px so sliding moves off-edge).
     let win_canon = Rect::new(
@@ -318,7 +335,12 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
             }
             let pill_len = px(total_l, s).min(max_span);
             let left = mon.left + (mon_len - pill_len) / 2;
-            let canon = Rect::new(left, pill_bottom - main_thick_px, left + pill_len, pill_bottom);
+            let canon = Rect::new(
+                left,
+                pill_bottom - main_thick_px,
+                left + pill_len,
+                pill_bottom,
+            );
             DockSurfaceLayout {
                 window_rect,
                 reserved_thickness,
@@ -342,19 +364,31 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
 
             let left_canon = if left_w > 0 {
                 let x0 = mon.left + outer_margin_px;
-                Some(Rect::new(x0, pill_bottom - side_thick_px, x0 + left_w, pill_bottom))
+                Some(Rect::new(
+                    x0,
+                    pill_bottom - side_thick_px,
+                    x0 + left_w,
+                    pill_bottom,
+                ))
             } else {
                 None
             };
             let right_canon = if right_w > 0 {
                 let x1 = mon.right - outer_margin_px;
-                Some(Rect::new(x1 - right_w, pill_bottom - side_thick_px, x1, pill_bottom))
+                Some(Rect::new(
+                    x1 - right_w,
+                    pill_bottom - side_thick_px,
+                    x1,
+                    pill_bottom,
+                ))
             } else {
                 None
             };
 
-            let avail_left = left_canon.map_or(mon.left + outer_margin_px, |r| r.right + min_island_gap_px);
-            let avail_right = right_canon.map_or(mon.right - outer_margin_px, |r| r.left - min_island_gap_px);
+            let avail_left =
+                left_canon.map_or(mon.left + outer_margin_px, |r| r.right + min_island_gap_px);
+            let avail_right =
+                right_canon.map_or(mon.right - outer_margin_px, |r| r.left - min_island_gap_px);
             let avail_mid = (avail_right - avail_left).max(80);
             let mid_w = px(p.middle_len, s).min(avail_mid);
 
@@ -365,7 +399,12 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
             } else {
                 avail_left + (avail_mid - mid_w) / 2
             };
-            let mid_canon = Rect::new(mid_left, pill_bottom - main_thick_px, mid_left + mid_w, pill_bottom);
+            let mid_canon = Rect::new(
+                mid_left,
+                pill_bottom - main_thick_px,
+                mid_left + mid_w,
+                pill_bottom,
+            );
 
             DockSurfaceLayout {
                 window_rect,
@@ -409,12 +448,27 @@ pub fn place_popup_inward(
     };
 
     let pad = 8;
-    x = x.clamp(monitor.left + pad, (monitor.right - pad - popup_w).max(monitor.left + pad));
-    y = y.clamp(monitor.top + pad, (monitor.bottom - pad - popup_h).max(monitor.top + pad));
+    x = x.clamp(
+        monitor.left + pad,
+        (monitor.right - pad - popup_w).max(monitor.left + pad),
+    );
+    y = y.clamp(
+        monitor.top + pad,
+        (monitor.bottom - pad - popup_h).max(monitor.top + pad),
+    );
     Rect::from_xywh(x, y, popup_w, popup_h)
 }
 
-fn point_in_triangle(px: i64, py: i64, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) -> bool {
+fn point_in_triangle(
+    px: i64,
+    py: i64,
+    ax: i64,
+    ay: i64,
+    bx: i64,
+    by: i64,
+    cx: i64,
+    cy: i64,
+) -> bool {
     let cross = |x1: i64, y1: i64, x2: i64, y2: i64, x3: i64, y3: i64| -> i64 {
         (x1 - x3) * (y2 - y3) - (x2 - x3) * (y1 - y3)
     };
@@ -549,10 +603,30 @@ pub fn point_in_preview_corridor(
 pub fn monitor_less_band(monitor: Rect, thickness: i32, edge: DockEdge) -> Rect {
     let t = thickness.max(1);
     match edge {
-        DockEdge::Bottom => Rect::new(monitor.left, monitor.top, monitor.right, (monitor.bottom - t).max(monitor.top + 1)),
-        DockEdge::Top => Rect::new(monitor.left, (monitor.top + t).min(monitor.bottom - 1), monitor.right, monitor.bottom),
-        DockEdge::Left => Rect::new((monitor.left + t).min(monitor.right - 1), monitor.top, monitor.right, monitor.bottom),
-        DockEdge::Right => Rect::new(monitor.left, monitor.top, (monitor.right - t).max(monitor.left + 1), monitor.bottom),
+        DockEdge::Bottom => Rect::new(
+            monitor.left,
+            monitor.top,
+            monitor.right,
+            (monitor.bottom - t).max(monitor.top + 1),
+        ),
+        DockEdge::Top => Rect::new(
+            monitor.left,
+            (monitor.top + t).min(monitor.bottom - 1),
+            monitor.right,
+            monitor.bottom,
+        ),
+        DockEdge::Left => Rect::new(
+            (monitor.left + t).min(monitor.right - 1),
+            monitor.top,
+            monitor.right,
+            monitor.bottom,
+        ),
+        DockEdge::Right => Rect::new(
+            monitor.left,
+            monitor.top,
+            (monitor.right - t).max(monitor.left + 1),
+            monitor.bottom,
+        ),
     }
 }
 
@@ -589,7 +663,9 @@ mod tests {
             });
             assert!(layout.left_pill.is_none());
             assert!(layout.right_pill.is_none());
-            let pill = layout.middle_pill.to_screen_rect(layout.window_rect.left, layout.window_rect.top);
+            let pill = layout
+                .middle_pill
+                .to_screen_rect(layout.window_rect.left, layout.window_rect.top);
             match edge {
                 DockEdge::Bottom => {
                     assert_eq!(layout.window_rect.bottom, mon.bottom);
@@ -636,8 +712,14 @@ mod tests {
                 assert!(left.right() < mid.x, "{edge:?}: left overlaps middle");
                 assert!(mid.right() < right.x, "{edge:?}: middle overlaps right");
             } else {
-                assert!(left.bottom() < mid.y, "{edge:?}: top island overlaps middle");
-                assert!(mid.bottom() < right.y, "{edge:?}: middle overlaps bottom island");
+                assert!(
+                    left.bottom() < mid.y,
+                    "{edge:?}: top island overlaps middle"
+                );
+                assert!(
+                    mid.bottom() < right.y,
+                    "{edge:?}: middle overlaps bottom island"
+                );
             }
         }
     }
@@ -670,31 +752,97 @@ mod tests {
         let top_anchor = Rect::new(920, 8, 990, 90);
         let top_popup = place_popup_inward(top_anchor, 900, 180, 10, DockEdge::Top, mon);
         // Inside gap directly below icon
-        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 955, 95));
+        assert!(point_in_preview_corridor(
+            top_anchor,
+            top_popup,
+            DockEdge::Top,
+            955,
+            95
+        ));
         // Moving diagonally down-left toward Card #1 (outside anchor X, above popup top)
-        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 740, 85));
+        assert!(point_in_preview_corridor(
+            top_anchor,
+            top_popup,
+            DockEdge::Top,
+            740,
+            85
+        ));
         // Moving diagonally down-right toward Card #4
-        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 1180, 85));
+        assert!(point_in_preview_corridor(
+            top_anchor,
+            top_popup,
+            DockEdge::Top,
+            1180,
+            85
+        ));
         // Inside popup itself
-        assert!(point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 600, 180));
+        assert!(point_in_preview_corridor(
+            top_anchor,
+            top_popup,
+            DockEdge::Top,
+            600,
+            180
+        ));
         // Far away from both dock and popup
-        assert!(!point_in_preview_corridor(top_anchor, top_popup, DockEdge::Top, 100, 600));
+        assert!(!point_in_preview_corridor(
+            top_anchor,
+            top_popup,
+            DockEdge::Top,
+            100,
+            600
+        ));
 
         // Bottom edge diagonal path upward
         let bot_anchor = Rect::new(920, 990, 990, 1072);
         let bot_popup = place_popup_inward(bot_anchor, 900, 180, 10, DockEdge::Bottom, mon);
-        assert!(point_in_preview_corridor(bot_anchor, bot_popup, DockEdge::Bottom, 740, 995));
-        assert!(!point_in_preview_corridor(bot_anchor, bot_popup, DockEdge::Bottom, 100, 400));
+        assert!(point_in_preview_corridor(
+            bot_anchor,
+            bot_popup,
+            DockEdge::Bottom,
+            740,
+            995
+        ));
+        assert!(!point_in_preview_corridor(
+            bot_anchor,
+            bot_popup,
+            DockEdge::Bottom,
+            100,
+            400
+        ));
 
         // Left & Right edges
         let left_anchor = Rect::new(8, 500, 90, 570);
         let left_popup = place_popup_inward(left_anchor, 240, 400, 10, DockEdge::Left, mon);
-        assert!(point_in_preview_corridor(left_anchor, left_popup, DockEdge::Left, 95, 535));
-        assert!(!point_in_preview_corridor(left_anchor, left_popup, DockEdge::Left, 900, 535));
+        assert!(point_in_preview_corridor(
+            left_anchor,
+            left_popup,
+            DockEdge::Left,
+            95,
+            535
+        ));
+        assert!(!point_in_preview_corridor(
+            left_anchor,
+            left_popup,
+            DockEdge::Left,
+            900,
+            535
+        ));
 
         let right_anchor = Rect::new(1830, 500, 1912, 570);
         let right_popup = place_popup_inward(right_anchor, 240, 400, 10, DockEdge::Right, mon);
-        assert!(point_in_preview_corridor(right_anchor, right_popup, DockEdge::Right, 1825, 535));
-        assert!(!point_in_preview_corridor(right_anchor, right_popup, DockEdge::Right, 900, 535));
+        assert!(point_in_preview_corridor(
+            right_anchor,
+            right_popup,
+            DockEdge::Right,
+            1825,
+            535
+        ));
+        assert!(!point_in_preview_corridor(
+            right_anchor,
+            right_popup,
+            DockEdge::Right,
+            900,
+            535
+        ));
     }
 }

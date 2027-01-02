@@ -35,16 +35,18 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, PAINTSTRUCT,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, HWND_TOPMOST, IDC_ARROW,
-    LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SetForegroundWindow,
-    SetWindowPos, ShowWindow, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    LoadCursorW, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WM_ACTIVATE, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{BOOL, w};
@@ -313,8 +315,14 @@ fn paint_popup(hwnd: HWND, st: &mut PopupState) {
             // Divider line above footer tooltip strip
             let div_y = st.footer_y - 3.0 * s;
             rt.DrawLine(
-                Vector2 { X: 10.0 * s, Y: div_y },
-                Vector2 { X: w - 10.0 * s, Y: div_y },
+                Vector2 {
+                    X: 10.0 * s,
+                    Y: div_y,
+                },
+                Vector2 {
+                    X: w - 10.0 * s,
+                    Y: div_y,
+                },
                 &div_b,
                 1.0,
                 None,
@@ -328,7 +336,10 @@ fn paint_popup(hwnd: HWND, st: &mut PopupState) {
                 if first_line.is_empty() {
                     (format!("Tray App #{}", idx + 1), false)
                 } else if first_line.chars().count() > 30 {
-                    (format!("{}…", first_line.chars().take(29).collect::<String>()), false)
+                    (
+                        format!("{}…", first_line.chars().take(29).collect::<String>()),
+                        false,
+                    )
                 } else {
                     (first_line.to_string(), false)
                 }
@@ -626,7 +637,12 @@ impl TrayOverflowPopup {
     }
 
     pub fn is_visible(&self) -> bool {
-        POPUP_STATE.with(|cell| cell.try_borrow().ok().and_then(|g| g.as_ref().map(|s| s.visible)).unwrap_or(false))
+        POPUP_STATE.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.visible))
+                .unwrap_or(false)
+        })
     }
 
     /// Toggles the overflow icon grid popup anchored inward from `anchor_screen_rect`.

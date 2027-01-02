@@ -41,7 +41,12 @@ pub enum DockMenuAction {
     QuitAndRestore,
 }
 
-fn append_str(menu: HMENU, flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS, id: usize, label: &str) {
+fn append_str(
+    menu: HMENU,
+    flags: windows::Win32::UI::WindowsAndMessaging::MENU_ITEM_FLAGS,
+    id: usize,
+    label: &str,
+) {
     let wide = to_wide(label);
     unsafe {
         let _ = AppendMenuW(menu, flags, id, PCWSTR(wide.as_ptr()));
@@ -222,12 +227,33 @@ pub fn show_dock_menu(
     append_str(menu, MF_POPUP, mag_sub.0 as usize, "Magnification");
     append_sep(menu);
 
-    let chk = |on: bool| if on { MF_STRING | MF_CHECKED } else { MF_STRING };
-    append_str(menu, chk(cfg.hide_windows_taskbar), 40, "Hide Windows Taskbar");
+    let chk = |on: bool| {
+        if on {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        }
+    };
+    append_str(
+        menu,
+        chk(cfg.hide_windows_taskbar),
+        40,
+        "Hide Windows Taskbar",
+    );
     append_str(menu, chk(cfg.reserve_space), 41, "Reserve Screen Space");
     append_str(menu, chk(cfg.auto_hide), 42, "Auto-Hide Dock");
-    append_str(menu, chk(cfg.hide_on_fullscreen), 43, "Hide in Fullscreen Apps");
-    append_str(menu, chk(cfg.show_tray_and_clock), 44, "Show System Tray && Clock");
+    append_str(
+        menu,
+        chk(cfg.hide_on_fullscreen),
+        43,
+        "Hide in Fullscreen Apps",
+    );
+    append_str(
+        menu,
+        chk(cfg.show_tray_and_clock),
+        44,
+        "Show System Tray && Clock",
+    );
     append_sep(menu);
     append_str(menu, MF_STRING, 50, "Task Manager");
     append_str(menu, MF_STRING, 51, "Dock Settings...");

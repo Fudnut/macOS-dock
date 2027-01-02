@@ -45,9 +45,17 @@ pub struct PinnedEntry {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PinnedKind {
-    Link { path: String },
-    Exe { path: String, #[serde(default)] args: String },
-    Packaged { aumid: String },
+    Link {
+        path: String,
+    },
+    Exe {
+        path: String,
+        #[serde(default)]
+        args: String,
+    },
+    Packaged {
+        aumid: String,
+    },
 }
 
 /// Complete user configuration saved as `config.toml`.
@@ -151,9 +159,10 @@ impl DockConfig {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(e) => return Err(format!("Cannot read {} ({e})", path.display())),
         };
-        let mut cfg: Self = toml::from_str(&raw)
-            .map_err(|_| format!("Invalid settings in {}", path.display()))?;
-        if !cfg.icon_size.is_finite() || !cfg.edge_gap.is_finite() || !cfg.corner_radius.is_finite() {
+        let mut cfg: Self =
+            toml::from_str(&raw).map_err(|_| format!("Invalid settings in {}", path.display()))?;
+        if !cfg.icon_size.is_finite() || !cfg.edge_gap.is_finite() || !cfg.corner_radius.is_finite()
+        {
             return Err(format!("Invalid dimensions in {}", path.display()));
         }
         cfg.sanitize();

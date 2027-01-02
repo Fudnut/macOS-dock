@@ -44,7 +44,8 @@ impl ShellStateFile {
 
     pub fn save_to(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create state dir: {e}"))?;
-        let text = serde_json::to_string_pretty(self).map_err(|e| format!("serialize state: {e}"))?;
+        let text =
+            serde_json::to_string_pretty(self).map_err(|e| format!("serialize state: {e}"))?;
         let path = Self::path_in(dir);
         let tmp = dir.join("shell-state.json.tmp");
         std::fs::write(&tmp, text).map_err(|e| format!("write temp state: {e}"))?;
@@ -73,7 +74,8 @@ mod tests {
 
     #[test]
     fn shell_state_roundtrip_and_clear() {
-        let dir = std::env::temp_dir().join(format!("macos-dock-state-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("macos-dock-state-test-{}", std::process::id()));
         let state = ShellStateFile {
             version: ShellStateFile::CURRENT_VERSION,
             host_pid: 4242,

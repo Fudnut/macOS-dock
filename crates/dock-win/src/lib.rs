@@ -50,7 +50,10 @@ fn system_file(name: &str) -> Option<PathBuf> {
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 pub fn from_wide_slice(slice: &[u16]) -> String {
@@ -93,4 +96,3 @@ mod tests {
         let _bars = taskbar::find_explorer_taskbars();
     }
 }
-
