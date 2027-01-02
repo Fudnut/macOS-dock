@@ -637,9 +637,10 @@ impl DockApp {
         let slot_kinds: Vec<SlotKind> = self.items.iter().map(|i| i.slot_kind()).collect();
 
         // Compute rest strip geometry FIRST so `rest_strip_start` is 100% invariant while magnifying.
-        let (rest_slots_l, rest_mid_l) = rest_spans(&slot_kinds, self.config.icon_size);
         let max_mid_l = self.max_middle_len();
-        let rest_strip_start = self.rest_strip_start(rest_mid_l, max_mid_l);
+        let (rest_slots_l, rest_mid_l) =
+            rest_spans(&slot_kinds, self.config.icon_size, Some(max_mid_l));
+        let rest_strip_start = self.rest_strip_start(rest_mid_l);
 
         // Update pointer_along_rest BEFORE computing magnified_spans (zero lag, zero drift!).
         if let Some((px_x, px_y)) = self.pointer_local
@@ -698,13 +699,12 @@ impl DockApp {
 
     fn max_middle_len(&self) -> f32 {
         let s = self.monitor.scale();
-        let vert = self.config.edge.is_vertical();
-        let mon_span_l = if vert {
-            self.monitor.rect.height() as f32 / s
-        } else {
-            self.monitor.rect.width() as f32 / s
-        };
-        (mon_span_l - 300.0).max(200.0)
+        let monitor = self.monitor.rect;
+        let full_len = monitor.width().max(monitor.height()) as f32 / s;
+        let (left_l, mid_l, right_l) = self.section_lengths_logical(full_len);
+        let surface = compute_surface_layout(&self.surface_params(left_l, mid_l, right_l));
+        let (_, avail_px) = self.middle_span(surface.middle_pill, left_l, right_l);
+        avail_px / s
     }
 
     fn surface_params(&self, left_len: f32, middle_len: f32, right_len: f32) -> LayoutParams {
@@ -724,7 +724,7 @@ impl DockApp {
         }
     }
 
-    fn strip_start(&self, pill: RectF, left_l: f32, right_l: f32, strip_l: f32) -> f32 {
+    fn middle_span(&self, pill: RectF, left_l: f32, right_l: f32) -> (f32, f32) {
         let s = self.monitor.scale();
         let vert = self.config.edge.is_vertical();
         let sep_px = 14.0 * s;
@@ -745,7 +745,6 @@ impl DockApp {
                 }
             }
         };
-        let mag_mid_px = strip_l * s;
         let avail_mid_px = match self.config.style {
             DockStyle::Islands => {
                 if vert {
@@ -765,17 +764,18 @@ impl DockApp {
                 (total - l_take - r_take).max(40.0)
             }
         };
-        mid_origin_along + ((avail_mid_px - mag_mid_px) * 0.5).max(0.0)
+        (mid_origin_along, avail_mid_px)
     }
 
-    fn rest_strip_start(&self, rest_mid_l: f32, max_mid_l: f32) -> f32 {
-        let (rest_left_l, rest_mid_clamped, rest_right_l) =
-            self.section_lengths_logical(rest_mid_l.min(max_mid_l));
-        let rest_surface = compute_surface_layout(&self.surface_params(
-            rest_left_l,
-            rest_mid_clamped,
-            rest_right_l,
-        ));
+    fn strip_start(&self, pill: RectF, left_l: f32, right_l: f32, strip_l: f32) -> f32 {
+        let (origin, avail_px) = self.middle_span(pill, left_l, right_l);
+        origin + ((avail_px - strip_l * self.monitor.scale()) * 0.5).max(0.0)
+    }
+
+    fn rest_strip_start(&self, rest_mid_l: f32) -> f32 {
+        let (rest_left_l, rest_mid_l, rest_right_l) = self.section_lengths_logical(rest_mid_l);
+        let rest_surface =
+            compute_surface_layout(&self.surface_params(rest_left_l, rest_mid_l, rest_right_l));
         self.strip_start(
             rest_surface.middle_pill,
             rest_left_l,
@@ -905,7 +905,7 @@ impl DockApp {
                 let rest_center = r_off_l + r_w_l * 0.5;
                 lift_offset(
                     ptr - rest_center,
-                    self.config.icon_size,
+                    r_w_l,
                     self.config.magnification,
                     presence_val,
                 ) * s

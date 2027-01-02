@@ -83,26 +83,19 @@ pub fn lift_offset(distance: f32, icon_size: f32, strength: MagnifyStrength, pre
 }
 
 /// Computes the rest positions (offset from strip start, extent) for each slot.
-pub fn rest_spans(slots: &[SlotKind], icon_size: f32) -> (Vec<(f32, f32)>, f32) {
-    let mut pos = STRIP_PADDING;
-    let mut out = Vec::with_capacity(slots.len());
-    for (i, kind) in slots.iter().enumerate() {
-        if i > 0 {
-            pos += ICON_GAP;
-        }
-        let w = match kind {
+pub fn rest_spans(
+    slots: &[SlotKind],
+    icon_size: f32,
+    max_total_len: Option<f32>,
+) -> (Vec<(f32, f32)>, f32) {
+    let sizes = slots
+        .iter()
+        .map(|kind| match kind {
             SlotKind::Icon => icon_size,
             SlotKind::Separator => SEPARATOR_THICKNESS,
-        };
-        out.push((pos, w));
-        pos += w;
-    }
-    let total = if slots.is_empty() {
-        STRIP_PADDING * 2.0
-    } else {
-        pos + STRIP_PADDING
-    };
-    (out, total)
+        })
+        .collect();
+    fit_spans(sizes, max_total_len)
 }
 
 /// Computes magnified spans `(offset, size)` and total strip length given a pointer coordinate
@@ -115,7 +108,7 @@ pub fn magnified_spans(
     presence: f32,
     max_total_len: Option<f32>,
 ) -> (Vec<(f32, f32)>, f32) {
-    let (rest, rest_total) = rest_spans(slots, icon_size);
+    let (rest, rest_total) = rest_spans(slots, icon_size, max_total_len);
     if slots.is_empty() || presence <= 0.0001 || strength == MagnifyStrength::Off {
         return (rest, rest_total);
     }
@@ -123,22 +116,24 @@ pub fn magnified_spans(
         return (rest, rest_total);
     };
 
-    let mut sizes = Vec::with_capacity(slots.len());
-    let mut natural = STRIP_PADDING * 2.0;
-    for (i, (&kind, &(r_pos, r_w))) in slots.iter().zip(&rest).enumerate() {
-        if i > 0 {
-            natural += ICON_GAP;
-        }
-        let w = match kind {
+    let sizes = slots
+        .iter()
+        .zip(&rest)
+        .map(|(kind, &(r_pos, r_w))| match kind {
             SlotKind::Icon => {
                 let center = r_pos + r_w * 0.5;
-                icon_size * scale_factor(ptr - center, icon_size, strength, presence)
+                r_w * scale_factor(ptr - center, r_w, strength, presence)
             }
-            SlotKind::Separator => SEPARATOR_THICKNESS,
-        };
-        sizes.push(w);
-        natural += w;
-    }
+            SlotKind::Separator => r_w,
+        })
+        .collect();
+    fit_spans(sizes, max_total_len)
+}
+
+fn fit_spans(sizes: Vec<f32>, max_total_len: Option<f32>) -> (Vec<(f32, f32)>, f32) {
+    let gap_count = sizes.len().saturating_sub(1);
+    let content_sum: f32 = sizes.iter().sum();
+    let natural = STRIP_PADDING * 2.0 + content_sum + gap_count as f32 * ICON_GAP;
 
     // If bounded by available screen width, compress gaps first, then shrink proportionally.
     let target_len = match max_total_len {
@@ -146,8 +141,6 @@ pub fn magnified_spans(
         _ => natural,
     };
 
-    let gap_count = slots.len().saturating_sub(1);
-    let content_sum: f32 = sizes.iter().sum();
     let inner = (target_len - STRIP_PADDING * 2.0).max(0.0);
 
     let (gap, shrink) = if gap_count == 0 {
@@ -173,7 +166,7 @@ pub fn magnified_spans(
     };
 
     let mut pos = STRIP_PADDING;
-    let mut out = Vec::with_capacity(slots.len());
+    let mut out = Vec::with_capacity(sizes.len());
     for (i, w) in sizes.into_iter().enumerate() {
         if i > 0 {
             pos += gap;
@@ -289,7 +282,7 @@ mod tests {
             SlotKind::Separator,
             SlotKind::Icon,
         ];
-        let (rest, rest_len) = rest_spans(&slots, 46.0);
+        let (rest, rest_len) = rest_spans(&slots, 46.0, None);
         let center_1 = rest[1].0 + rest[1].1 * 0.5;
         let (mag, mag_len) = magnified_spans(
             &slots,
@@ -306,6 +299,24 @@ mod tests {
                 pair[0].0 + pair[0].1 <= pair[1].0 + 0.01,
                 "slots must not overlap"
             );
+        }
+    }
+
+    #[test]
+    fn crowded_strip_fits_the_limit_at_rest_and_under_the_pointer() {
+        let slots = [SlotKind::Icon; 40];
+        for pointer in [None, Some(300.0)] {
+            let (spans, total) = magnified_spans(
+                &slots,
+                58.0,
+                MagnifyStrength::Full,
+                pointer,
+                1.0,
+                Some(1000.0),
+            );
+            assert!(total <= 1000.1, "{pointer:?}: strip is {total} long");
+            let (last_pos, last_size) = spans[slots.len() - 1];
+            assert!(last_pos + last_size <= 1000.1 - STRIP_PADDING);
         }
     }
 
