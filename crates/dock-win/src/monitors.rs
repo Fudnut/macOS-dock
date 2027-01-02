@@ -3,8 +3,8 @@
 use dock_core::geometry::Rect;
 use windows::Win32::Foundation::{LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MONITORINFOEXW, MonitorFromPoint,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTOPRIMARY, MONITORINFOEXW,
+    MonitorFromPoint,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -66,7 +66,7 @@ pub fn primary_monitor() -> Option<MonitorInfo> {
         }
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if !GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+        if !GetMonitorInfoW(hmon, (&raw mut mi).cast()).as_bool() {
             return None;
         }
         Some(MonitorInfo {
@@ -93,7 +93,7 @@ unsafe extern "system" fn enum_monitors_cb(
         let out = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
         let mut mi = MONITORINFOEXW::default();
         mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        if GetMonitorInfoW(hmon, &mut mi.monitorInfo as *mut MONITORINFO).as_bool() {
+        if GetMonitorInfoW(hmon, (&raw mut mi).cast()).as_bool() {
             out.push(MonitorInfo {
                 handle: hmon.0 as isize,
                 rect: rect_of(mi.monitorInfo.rcMonitor),
