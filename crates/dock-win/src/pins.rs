@@ -39,6 +39,9 @@ fn read_taskband_favorites() -> Vec<u8> {
     let value = to_wide("Favorites");
     let mut size = 0u32;
     let mut kind = REG_VALUE_TYPE(REG_BINARY.0);
+    // SAFETY: The first call gets only the size. `buf` then has exactly `size` bytes, and if the
+    // value grew since then the second call fails and does not overrun it. Both strings are
+    // NUL-terminated and live until the function returns.
     unsafe {
         if RegGetValueW(
             HKEY_CURRENT_USER,
@@ -197,6 +200,9 @@ fn expand_env_vars(s: &str) -> String {
 
 fn resolve_lnk(lnk_path: &Path) -> LinkInfo {
     let mut info = LinkInfo::default();
+    // SAFETY: `link` and its casts are live COM references. `wide` is NUL-terminated and outlives
+    // `Load`. Both path buffers are passed as slices with their lengths, and the null find data
+    // pointer is optional.
     unsafe {
         let Ok(link): Result<IShellLinkW, _> =
             CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)

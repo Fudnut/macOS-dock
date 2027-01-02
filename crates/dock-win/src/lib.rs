@@ -24,15 +24,21 @@ pub fn initialize_com() -> windows::core::Result<impl Drop> {
     struct Apartment(std::marker::PhantomData<*mut ()>);
     impl Drop for Apartment {
         fn drop(&mut self) {
+            // SAFETY: An `Apartment` exists only after `CoInitializeEx` succeeded, and its raw
+            // pointer marker makes it `!Send`, so this is the one matching call on the same thread.
             unsafe { CoUninitialize() };
         }
     }
+    // SAFETY: The reserved argument is `None`, and the call takes no other pointer. On success the
+    // `Apartment` below balances it.
     unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
     Ok(Apartment(std::marker::PhantomData))
 }
 
 fn windows_file(directory: unsafe fn(Option<&mut [u16]>) -> u32, name: &str) -> Option<PathBuf> {
     let mut buf = [0u16; 1024];
+    // SAFETY: The only callers pass `GetWindowsDirectoryW` and `GetSystemDirectoryW`. Both write at
+    // most the length of the slice, which is all of `buf`.
     let len = unsafe { directory(Some(&mut buf)) } as usize;
     if len == 0 || len >= buf.len() {
         return None;

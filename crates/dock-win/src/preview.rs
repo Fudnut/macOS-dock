@@ -110,11 +110,15 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
             hwndTrack: hwnd,
             dwHoverTime: 0,
         };
+        // SAFETY: `tme` is a live local with its true `cbSize`, and `hwnd` is the popup that is
+        // processing this message.
         unsafe {
             let _ = TrackMouseEvent(&mut tme);
         }
     }
     if changed {
+        // SAFETY: `hwnd` is the popup that is processing this message, and the `None` rectangle
+        // selects its full client area.
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -133,6 +137,8 @@ fn on_mouse_leave(hwnd: HWND) {
         diff
     });
     if changed {
+        // SAFETY: `hwnd` is the popup that is processing `WM_MOUSELEAVE`, and the call takes no
+        // rectangle pointer.
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -162,6 +168,8 @@ fn on_left_button_down(hwnd: HWND, lparam: LPARAM) {
         } else {
             focus_window(target_hwnd);
         }
+        // SAFETY: `hwnd` is the popup that is processing this click, and the call is on the thread
+        // that owns it.
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
@@ -177,6 +185,9 @@ fn paint_card(
     card_hover_rgb: u32,
 ) {
     let close_hover_rgb = 0x003A3AE0; // red in BGR
+    // SAFETY: `hdc` is the paint context that `on_paint` keeps open during this call. Each brush is
+    // created here and deleted once after its fill. The text buffers are live slices, and without
+    // `DT_MODIFYSTRING` the ellipsis does not write past them.
     unsafe {
         let fill = CreateSolidBrush(COLORREF(if st.hover_card == Some(idx) {
             card_hover_rgb
@@ -218,6 +229,9 @@ fn paint_card(
 }
 
 fn on_paint(hwnd: HWND) {
+    // SAFETY: `hwnd` is the popup that is processing `WM_PAINT`. `BeginPaint` and `EndPaint` are
+    // paired on the local `ps`. The brush is deleted after its fill, and the font after the old
+    // font is selected again.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
@@ -309,11 +323,16 @@ unsafe extern "system" fn preview_wndproc(
             on_paint(hwnd);
             LRESULT(0)
         }
+        // SAFETY: These are the unchanged arguments that Windows passed to this window procedure
+        // for the current message.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
 fn register_thumbnail(popup: HWND, source: isize, thumb_area: RECT) -> isize {
+    // SAFETY: `popup` is the live window of the calling `HoverPreview`, and Windows checks
+    // `source`. `t` is used only after a successful registration, and is either returned to the
+    // caller or unregistered. `props` is a live local.
     unsafe {
         let mut thumb = 0isize;
         if let Ok(t) = DwmRegisterThumbnail(popup, HWND(source as *mut c_void)) {
@@ -387,6 +406,9 @@ pub struct HoverPreview {
 
 impl HoverPreview {
     pub fn new() -> anyhow::Result<Self> {
+        // SAFETY: The class name is static and `preview_wndproc` has the `WNDPROC` signature and
+        // lives as long as the process. `cls` and `corner` are live locals for the calls that read
+        // them, and the size of `corner` is passed.
         unsafe {
             let hinst = GetModuleHandleW(None)?;
             let cls = WNDCLASSW {
@@ -432,11 +454,15 @@ impl HoverPreview {
     }
 
     pub fn is_visible(&self) -> bool {
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and the call takes
+        // no pointer.
         self.visible && unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
     /// Reconciles cached state if the popup closed itself on a card/close click.
     pub fn sync_visible(&mut self) {
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. The call only asks
+        // for its state.
         if self.visible && !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
             self.unregister_all();
             self.visible = false;
@@ -467,6 +493,8 @@ impl HoverPreview {
             let mut st = s.borrow_mut();
             for c in st.cards.drain(..) {
                 if c.thumb != 0 {
+                    // SAFETY: `c.thumb` is a successful registration, because failures are stored
+                    // as 0. `drain` removes the card, so it is unregistered only once.
                     unsafe {
                         let _ = DwmUnregisterThumbnail(c.thumb);
                     }
@@ -517,6 +545,8 @@ impl HoverPreview {
         let popup_h = card_h + card_pad * 2;
         let rect = place_popup_inward(anchor_screen, popup_w, popup_h, gap, edge, monitor);
 
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. `dark` is the `BOOL`
+        // that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed with its size.
         unsafe {
             let dark = BOOL::from(!light_theme);
             let _ = DwmSetWindowAttribute(
@@ -575,6 +605,8 @@ impl HoverPreview {
             return;
         }
         self.unregister_all();
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and hiding it
+        // involves no pointer.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -602,6 +634,8 @@ fn fit_aspect(area: RECT, src_w: i32, src_h: i32) -> RECT {
 impl Drop for HoverPreview {
     fn drop(&mut self) {
         self.unregister_all();
+        // SAFETY: This object created `self.hwnd`. The raw handle makes the object `!Send`, so this
+        // is the thread that owns the window, and no method can use the handle after `drop`.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

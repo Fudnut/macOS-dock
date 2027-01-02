@@ -69,6 +69,8 @@ impl TrayShared {
     fn bump(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(h) = *self.notify_hwnd.lock() {
+            // SAFETY: The message goes to the thread that owns the dock window and has zero
+            // parameters, so no pointer crosses threads. If the window is gone, the post fails.
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(h as *mut c_void)),
@@ -194,6 +196,8 @@ const TIMER_INITIAL_BROADCAST: usize = 3;
 
 fn window_pid(hwnd: isize) -> Option<u32> {
     let mut pid = 0;
+    // SAFETY: `pid` is a live local, and `hwnd` is passed by value. An invalid window leaves `pid`
+    // at 0.
     unsafe { GetWindowThreadProcessId(HWND(hwnd as *mut c_void), Some(&mut pid)) };
     (pid != 0).then_some(pid)
 }
@@ -222,6 +226,8 @@ fn refresh_tray_properties(proxy: HWND) {
     for name in ["TaskbandHWND", "AllowConsentToStealFocus"] {
         let wide = to_wide(name);
         let key = PCWSTR(wide.as_ptr());
+        // SAFETY: `key` points into `wide`, which lives for the full loop pass. The property values
+        // are opaque handles that are copied and never dereferenced here.
         unsafe {
             let value = explorer.map(|h| GetPropW(h, key)).unwrap_or_default();
             if value.0.is_null() {
@@ -234,6 +240,8 @@ fn refresh_tray_properties(proxy: HWND) {
 }
 
 unsafe fn broadcast_taskbar_created(proxy_hwnd: HWND) {
+    // SAFETY: Both calls take handles by value, and the registered message has zero parameters.
+    // Windows checks `proxy_hwnd`.
     unsafe {
         // Ensure our proxy Shell_TrayWnd is first in Z-order before apps call FindWindowW("Shell_TrayWnd").
         let _ = SetWindowPos(
@@ -268,6 +276,8 @@ unsafe extern "system" fn tray_proxy_wndproc(
             };
 
             // Windows marshals WM_COPYDATA for the lifetime of this synchronous call.
+            // SAFETY: Windows refuses to post `WM_COPYDATA`, so `lparam` is null or points to an
+            // aligned `COPYDATASTRUCT` that stays valid until this procedure returns.
             let Some(cds) = (unsafe { (lparam.0 as *const COPYDATASTRUCT).as_ref() }) else {
                 return LRESULT(0);
             };
@@ -276,6 +286,9 @@ unsafe extern "system" fn tray_proxy_wndproc(
             {
                 return LRESULT(0);
             }
+            // SAFETY: `lpData` is not null, and Windows copied `cbData` bytes there for this
+            // message. The size check above limits the length, and `bytes` is not used after this
+            // procedure returns.
             let bytes =
                 unsafe { std::slice::from_raw_parts(cds.lpData.cast::<u8>(), cds.cbData as usize) };
             let mut accepted_add = false;
@@ -303,6 +316,9 @@ unsafe extern "system" fn tray_proxy_wndproc(
             // retain a recycled HWND or hold the icon locks across a synchronous call.
             let mut reply = 0usize;
             if let Some(explorer) = find_explorer_primary_tray() {
+                // SAFETY: `lparam` is the `COPYDATASTRUCT` of the message that is still in
+                // progress, so it is valid until the call returns, and Windows copies its data for
+                // Explorer. `reply` is a local that is written only before the return.
                 unsafe {
                     let _ = SendMessageTimeoutW(
                         explorer,
@@ -332,6 +348,8 @@ unsafe extern "system" fn tray_proxy_wndproc(
             } else if wparam.0 == TIMER_ZORDER {
                 refresh_tray_properties(hwnd);
                 // Keep proxy Shell_TrayWnd at the front of the HWND Z-order so new tray icons find us first.
+                // SAFETY: `hwnd` is the proxy window that is processing this timer message, and the
+                // call takes no pointer.
                 unsafe {
                     let _ = SetWindowPos(
                         hwnd,
@@ -344,6 +362,9 @@ unsafe extern "system" fn tray_proxy_wndproc(
                     );
                 }
             } else if wparam.0 == TIMER_INITIAL_BROADCAST {
+                // SAFETY: `hwnd` is the live proxy window, on the thread that owns it, and
+                // `TIMER_INITIAL_BROADCAST` is its own timer. This is also the window that
+                // `broadcast_taskbar_created` needs.
                 unsafe {
                     let _ = KillTimer(Some(hwnd), TIMER_INITIAL_BROADCAST);
                     broadcast_taskbar_created(hwnd);
@@ -352,11 +373,15 @@ unsafe extern "system" fn tray_proxy_wndproc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // SAFETY: The call takes only an exit code, and this thread owns the message loop that
+            // gets `WM_QUIT`.
             unsafe {
                 PostQuitMessage(0);
             }
             LRESULT(0)
         }
+        // SAFETY: These are the unchanged arguments that Windows passed to this window procedure
+        // for the current message.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
@@ -384,6 +409,10 @@ impl TrayHost {
                     *cell.borrow_mut() = Some(sh_bg.clone());
                 });
 
+                // SAFETY: The class name is static, and `tray_proxy_wndproc` has the `WNDPROC`
+                // signature and lives as long as the process. This thread creates the window, runs
+                // its message loop and destroys it. `cls` and `msg` are live locals for the calls
+                // that use them.
                 unsafe {
                     let hinst = GetModuleHandleW(None).unwrap_or_default();
                     let cls = WNDCLASSW {
@@ -484,6 +513,8 @@ impl TrayHost {
             return;
         };
         let hwnd = HWND(entry.hwnd as *mut c_void);
+        // SAFETY: `hwnd` is passed by value and checked by Windows. The callback message number is
+        // 0x400 or higher, so Windows does not treat its parameters as pointers.
         unsafe {
             if window_pid(entry.hwnd) != Some(entry.owner_pid) {
                 self.shared.sweep_dead();
@@ -503,6 +534,9 @@ impl Drop for TrayHost {
     fn drop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         if let Some(h) = *self.proxy_hwnd.lock() {
+            // SAFETY: `WM_CLOSE` is posted with zero parameters. The proxy thread clears
+            // `proxy_hwnd` after it destroys the window, and Windows checks the handle if that
+            // happens at the same time.
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(h as *mut c_void)),

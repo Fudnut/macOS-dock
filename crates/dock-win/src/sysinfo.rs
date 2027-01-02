@@ -49,6 +49,8 @@ pub fn is_system_light_theme() -> bool {
     let mut data: u32 = 0;
     let mut size: u32 = size_of::<u32>() as u32;
     let mut kind = REG_VALUE_TYPE(REG_DWORD.0);
+    // SAFETY: `data` is 4 bytes and `size` says 4, so Windows cannot write past it. `subkey` and
+    // `value` are NUL-terminated and live until the function returns.
     unsafe {
         if RegGetValueW(
             HKEY_CURRENT_USER,
@@ -69,6 +71,8 @@ pub fn is_system_light_theme() -> bool {
 }
 
 fn default_audio_volume() -> Option<IAudioEndpointVolume> {
+    // SAFETY: The class ID is a static constant. Each interface is returned with its own reference,
+    // and its wrapper releases it once.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
@@ -84,6 +88,8 @@ pub fn read_audio_status() -> (u8, bool) {
     let Some(vol) = default_audio_volume() else {
         return (50, false);
     };
+    // SAFETY: `vol` is a live endpoint interface that this function got on this thread. Both
+    // getters return their result by value through the wrapper.
     unsafe {
         let scalar = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
         let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
@@ -96,6 +102,8 @@ pub fn step_audio_volume(delta_percent: i32) {
     let Some(vol) = default_audio_volume() else {
         return;
     };
+    // SAFETY: `vol` is a live endpoint interface that this function got on this thread. The null
+    // event context is optional for both setters.
     unsafe {
         let cur = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
         let next = (cur + delta_percent as f32 / 100.0).clamp(0.0, 1.0);
@@ -111,6 +119,8 @@ pub fn toggle_audio_mute() {
     let Some(vol) = default_audio_volume() else {
         return;
     };
+    // SAFETY: `vol` is a live endpoint interface that this function got on this thread. The null
+    // event context of `SetMute` is optional.
     unsafe {
         let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
         let _ = vol.SetMute(!muted, std::ptr::null());
@@ -119,6 +129,8 @@ pub fn toggle_audio_mute() {
 
 /// Queries Windows Network List Manager for internet/network connectivity.
 pub fn is_network_online() -> bool {
+    // SAFETY: The class ID is a static constant, and `nlm` owns the returned reference until the
+    // end of this block.
     unsafe {
         let Ok(nlm): Result<INetworkListManager, _> =
             CoCreateInstance(&NetworkListManager, None, CLSCTX_INPROC_SERVER)
@@ -167,6 +179,8 @@ fn local_clock_formats_noon_and_midnight() {
 
 /// Polls a full `SystemStatus` snapshot for the dock's status/clock area.
 pub fn read_system_status(clock_24h: bool) -> SystemStatus {
+    // SAFETY: The wrapper gives `GetLocalTime` its own `SYSTEMTIME` to fill and returns it by
+    // value.
     let (time_text, date_text) = clock_text(unsafe { GetLocalTime() }, clock_24h);
     let (volume_percent, muted) = read_audio_status();
     SystemStatus {
@@ -206,6 +220,9 @@ pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
     let wide = to_wide(&format!("\"{path}\""));
     let subkey = to_wide(RUN_SUBKEY);
     let val_name = to_wide(RUN_VALUE_NAME);
+    // SAFETY: `bytes` covers exactly the initialized units of `wide`, and `u8` has no alignment
+    // need. `size` is the byte length of `buf`. The strings live until the function returns. `hkey`
+    // is used only after a successful open and closed once.
     unsafe {
         let mut hkey = windows::Win32::System::Registry::HKEY::default();
         let access = if enable {

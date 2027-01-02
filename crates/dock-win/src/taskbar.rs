@@ -58,6 +58,8 @@ pub fn runs_windows_explorer(pid: u32) -> bool {
     }
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: `h` is opened here and closed once before any return that follows. `len` starts as
+    // the size of `buf`, so Windows writes only inside `buf`.
     let path = unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return false;
@@ -78,6 +80,8 @@ pub fn runs_windows_explorer(pid: u32) -> bool {
 }
 
 pub fn process_start_time(pid: u32) -> Option<u64> {
+    // SAFETY: `h` is opened here and closed once after the query. The four `FILETIME` out pointers
+    // are locals that outlive `GetProcessTimes`.
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
         let (mut c, mut e, mut k, mut u) = (
@@ -102,6 +106,9 @@ pub struct ExplorerTaskbarWindow {
 }
 
 unsafe extern "system" fn enum_explorer_taskbars_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `EnumWindows` passes back the `lparam` from `find_explorer_taskbars`, a pointer to
+    // its live `Vec`. That function does not touch the `Vec` until the enumeration ends, so this is
+    // the only reference.
     unsafe {
         let list = &mut *(lparam.0 as *mut Vec<ExplorerTaskbarWindow>);
         let mut buf = [0u16; 64];
@@ -134,6 +141,9 @@ unsafe extern "system" fn enum_explorer_taskbars_cb(hwnd: HWND, lparam: LPARAM) 
 /// Never matches our own proxy `Shell_TrayWnd` because it verifies `explorer.exe`.
 pub fn find_explorer_taskbars() -> Vec<ExplorerTaskbarWindow> {
     let mut list = Vec::new();
+    // SAFETY: `EnumWindows` calls `enum_explorer_taskbars_cb` only before it returns, on this
+    // thread, so the pointer to `list` stays valid. The callback casts it back to the same `Vec`
+    // type.
     unsafe {
         let _ = EnumWindows(
             Some(enum_explorer_taskbars_cb),
@@ -148,9 +158,12 @@ pub fn find_explorer_primary_tray() -> Option<HWND> {
     // Tray notifications can be frequent. Only query matching top-level windows.
     let mut after = None;
     while let Ok(hwnd) =
+        // SAFETY: The class name is a static string. `after` is null or the window from the previous
+        // step, and if that window is gone the call fails and the loop ends.
         unsafe { FindWindowExW(None, after, windows::core::w!("Shell_TrayWnd"), None) }
     {
         let mut pid = 0;
+        // SAFETY: `pid` is a live local that stays 0 if `hwnd` is already gone.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
         if runs_windows_explorer(pid) {
             return Some(hwnd);
@@ -167,6 +180,8 @@ fn get_explorer_autohide() -> Option<bool> {
         hWnd: hwnd,
         ..Default::default()
     };
+    // SAFETY: `abd` is a live local with its true `cbSize`. `ABM_GETSTATE` returns the state as a
+    // value.
     let state = unsafe { SHAppBarMessage(ABM_GETSTATE, &mut abd) } as u32;
     Some(state & ABS_AUTOHIDE != 0)
 }
@@ -181,6 +196,8 @@ fn set_explorer_autohide(enable: bool) -> bool {
         lParam: LPARAM((if enable { ABS_AUTOHIDE } else { 0 } | ABS_ALWAYSONTOP) as isize),
         ..Default::default()
     };
+    // SAFETY: `abd` is a live local with its true `cbSize`. `ABM_SETSTATE` reads only `hWnd` and
+    // `lParam` from it, and Windows checks `hWnd`.
     unsafe {
         SHAppBarMessage(ABM_SETSTATE, &mut abd);
     }
@@ -196,6 +213,8 @@ fn get_searchbox_taskbar_mode() -> Option<u32> {
     let mut data: u32 = 0;
     let mut size: u32 = size_of::<u32>() as u32;
     let mut kind = REG_VALUE_TYPE(REG_DWORD.0);
+    // SAFETY: `data` is 4 bytes and `size` says 4, so Windows cannot write past it. `subkey` and
+    // `val_name` are NUL-terminated and live until the function returns.
     unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -217,6 +236,9 @@ fn set_searchbox_taskbar_mode(mode: u32) -> bool {
     let subkey = to_wide(SEARCH_REG_SUBKEY);
     let val_name = to_wide(SEARCH_MODE_VALUE);
     let param = to_wide("ImmersiveColorSet");
+    // SAFETY: `subkey`, `val_name` and `param` are NUL-terminated and live until the function
+    // returns. `hkey` is used only after a successful open and closed once. Windows copies the
+    // `param` string for other processes, and no window procedure in this process reads it.
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(
@@ -261,6 +283,8 @@ fn set_window_visibility(hwnd: HWND, visible: bool) {
     } else {
         SWP_HIDEWINDOW
     };
+    // SAFETY: `hwnd` is passed by value and checked by Windows, and no pointer is involved.
+    // `SWP_ASYNCWINDOWPOS` posts the request to the thread that owns the window.
     unsafe {
         let _ = SetWindowPos(
             hwnd,
@@ -286,6 +310,8 @@ pub fn emergency_restore_all(state_dir: &Path) {
     for _ in 0..8 {
         if bars
             .iter()
+            // SAFETY: `b.hwnd` is only a handle value from the enumeration. For a taskbar that is
+            // gone, Windows returns false.
             .all(|b| unsafe { IsWindowVisible(b.hwnd).as_bool() })
         {
             break;
@@ -334,6 +360,8 @@ struct RunningGuard {
 
 impl RunningGuard {
     fn stop(mut self) {
+        // SAFETY: `spawn_guard` gave this object the only copy of `stop_event`. `stop` consumes the
+        // object, so the event is signaled and closed only once.
         unsafe {
             let _ = SetEvent(self.stop_event);
             let _ = CloseHandle(self.stop_event);
@@ -395,6 +423,9 @@ impl TaskbarController {
 
         let ready_w = to_wide(&ready_name);
         let stop_w = to_wide(&stop_name);
+        // SAFETY: `ready_w` and `stop_w` are NUL-terminated and outlive the two calls. Each error
+        // path closes the events that exist at that point, and the success path returns both open
+        // handles.
         let (ready_event, stop_event) = unsafe {
             let r = CreateEventW(None, true, false, PCWSTR(ready_w.as_ptr()))
                 .map_err(|e| format!("create ready event: {e}"))?;
@@ -448,6 +479,8 @@ impl TaskbarController {
 
         let mut child = match spawn_result {
             Some(c) => c,
+            // SAFETY: `spawn_guard` owns both events and no guard process started. This arm
+            // returns, so nothing uses or closes them again.
             None => unsafe {
                 let _ = CloseHandle(ready_event);
                 let _ = CloseHandle(stop_event);
@@ -457,12 +490,18 @@ impl TaskbarController {
 
         // A guard confined to a job exits without arming. Stop waiting as soon as it exits.
         let handles = [ready_event, HANDLE(child.as_raw_handle())];
+        // SAFETY: `ready_event` is still open, and `child` owns the process handle and outlives the
+        // wait. The wrapper passes the count of the array.
         let wait = unsafe { WaitForMultipleObjects(&handles, false, 3000) };
+        // SAFETY: `spawn_guard` owns `ready_event`, the wait on it is over, and no later code uses
+        // it.
         unsafe {
             let _ = CloseHandle(ready_event);
         }
         if wait != WAIT_OBJECT_0 || !matches!(child.try_wait(), Ok(None)) {
             let _ = child.kill();
+            // SAFETY: This path returns an error, so `stop_event` does not move into a
+            // `RunningGuard` and is closed only here.
             unsafe {
                 let _ = CloseHandle(stop_event);
             }
@@ -543,6 +582,8 @@ impl TaskbarController {
         for _ in 0..8 {
             if bars
                 .iter()
+                // SAFETY: `b.hwnd` is only a handle value from the enumeration. A taskbar that is
+                // gone counts as hidden.
                 .all(|b| unsafe { !IsWindowVisible(b.hwnd).as_bool() })
             {
                 break;
@@ -622,6 +663,9 @@ impl TaskbarController {
         for rec in &self.hidden_records {
             let hwnd = HWND(rec.handle as *mut c_void);
             if !bars.iter().any(|b| b.hwnd == hwnd) {
+                // SAFETY: The recorded `hwnd` can be stale, but both calls take it by value and
+                // Windows checks it. `buf` is passed as a slice with its length, and `pid` is a
+                // live local.
                 unsafe {
                     let mut buf = [0u16; 64];
                     let n = GetClassNameW(hwnd, &mut buf);
@@ -639,6 +683,8 @@ impl TaskbarController {
         for _ in 0..8 {
             if bars
                 .iter()
+                // SAFETY: `b.hwnd` is only a handle value from the enumeration. If Explorer closed
+                // the window, the call returns false and the loop is limited to 8 passes.
                 .all(|b| unsafe { IsWindowVisible(b.hwnd).as_bool() })
             {
                 break;

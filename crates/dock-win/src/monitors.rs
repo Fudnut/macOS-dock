@@ -32,6 +32,8 @@ impl MonitorInfo {
 
 /// Enables Per-Monitor DPI Awareness v2 for the entire process. Call once early in `main`.
 pub fn enable_per_monitor_dpi() {
+    // SAFETY: The call takes only a predefined context constant and no pointer. Windows returns an
+    // error if the awareness is already set.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
@@ -43,6 +45,8 @@ fn rect_of(r: RECT) -> Rect {
 
 fn query_dpi(hmon: HMONITOR) -> u32 {
     let (mut dx, mut dy) = (96u32, 96u32);
+    // SAFETY: `dx` and `dy` are live locals for the two results. `hmon` is passed by value, and a
+    // monitor that is gone gives an error.
     unsafe {
         if GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy).is_ok() && dx > 0 {
             dx
@@ -53,6 +57,8 @@ fn query_dpi(hmon: HMONITOR) -> u32 {
 }
 
 pub fn primary_monitor() -> Option<MonitorInfo> {
+    // SAFETY: `cbSize` is the size of `MONITORINFOEXW`, and `mi` is a full structure of that type
+    // with `monitorInfo` at offset 0, so Windows writes only inside `mi`.
     unsafe {
         let hmon = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
         if hmon.is_invalid() {
@@ -80,6 +86,9 @@ unsafe extern "system" fn enum_monitors_cb(
     _rc: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
+    // SAFETY: `lparam` is the pointer to the `Vec` from `all_monitors`, which does not touch it
+    // until the enumeration ends. `mi` is a full `MONITORINFOEXW` and `cbSize` is its size, so
+    // Windows writes only inside `mi`.
     unsafe {
         let out = &mut *(lparam.0 as *mut Vec<MonitorInfo>);
         let mut mi = MONITORINFOEXW::default();
@@ -100,6 +109,9 @@ unsafe extern "system" fn enum_monitors_cb(
 
 pub fn all_monitors() -> Vec<MonitorInfo> {
     let mut out = Vec::new();
+    // SAFETY: `EnumDisplayMonitors` calls `enum_monitors_cb` only before it returns, on this
+    // thread, so the pointer to `out` stays valid. The callback casts it back to the same `Vec`
+    // type.
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
@@ -114,6 +126,7 @@ pub fn all_monitors() -> Vec<MonitorInfo> {
 /// Returns current cursor position in screen device pixels.
 pub fn cursor_pos() -> Option<(i32, i32)> {
     let mut pt = POINT::default();
+    // SAFETY: `pt` is a live local `POINT`, and `GetCursorPos` writes only that structure.
     unsafe {
         windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt)
             .ok()

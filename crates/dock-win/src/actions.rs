@@ -28,6 +28,8 @@ pub fn launch(target: &LaunchTarget) {
     match target {
         LaunchTarget::Link(path) => {
             let file = to_wide(&path.to_string_lossy());
+            // SAFETY: `file` is a NUL-terminated buffer that lives until the end of this match arm,
+            // after the call. The null parameters and directory are optional.
             unsafe {
                 ShellExecuteW(
                     None,
@@ -50,6 +52,9 @@ pub fn launch(target: &LaunchTarget) {
             } else {
                 Some(to_wide(args))
             };
+            // SAFETY: `file`, `params` and `dir` are NUL-terminated buffers that live until the end
+            // of this match arm. `params.as_ref()` borrows the string, so its pointer does not
+            // dangle.
             unsafe {
                 ShellExecuteW(
                     None,
@@ -74,6 +79,8 @@ pub fn launch(target: &LaunchTarget) {
             };
             let file = to_wide(&path.to_string_lossy());
             let params = to_wide(&arg);
+            // SAFETY: `file` (Explorer) and `params` (the `shell:AppsFolder` argument) are
+            // NUL-terminated buffers that live until the end of this match arm.
             unsafe {
                 ShellExecuteW(
                     None,
@@ -95,6 +102,9 @@ pub fn focus_window(hwnd_val: isize) {
         return;
     }
     let root = HWND(hwnd_val as *mut c_void);
+    // SAFETY: Every window handle is passed by value and checked by Windows, so a window that
+    // closes in between only makes a call fail. `target_pid` is the only out pointer and is a live
+    // local. Each thread input attachment that succeeded is detached.
     unsafe {
         let target = {
             let pop = GetLastActivePopup(root);
@@ -182,6 +192,8 @@ pub fn minimize_window(hwnd_val: isize) {
         return;
     }
     let hwnd = HWND(hwnd_val as *mut c_void);
+    // SAFETY: `hwnd` is not null and is passed by value. If the window closed, `ShowWindow` fails
+    // without a memory access here.
     unsafe {
         let _ = ShowWindow(hwnd, SW_MINIMIZE);
     }
@@ -193,6 +205,8 @@ pub fn close_window(hwnd_val: isize) {
         return;
     }
     let hwnd = HWND(hwnd_val as *mut c_void);
+    // SAFETY: `WM_CLOSE` is posted with zero parameters, so no pointer goes to the other process.
+    // Windows checks `hwnd`.
     unsafe {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
@@ -211,6 +225,8 @@ pub fn open_place(place: Place) {
     };
     let exe = to_wide(&path.to_string_lossy());
     let arg = to_wide(&target);
+    // SAFETY: `exe` and `arg` are NUL-terminated buffers that live until the function returns,
+    // after the synchronous `ShellExecuteW` call.
     unsafe {
         ShellExecuteW(
             None,
@@ -239,6 +255,8 @@ pub fn open_task_manager() {
         return;
     };
     let exe = to_wide(&path.to_string_lossy());
+    // SAFETY: `exe` is the NUL-terminated path of `taskmgr.exe` and lives until the function
+    // returns. The other string arguments are static or null.
     unsafe {
         ShellExecuteW(
             None,
@@ -255,6 +273,8 @@ pub fn open_task_manager() {
 // window owns input, including a full-screen Remote Desktop client.
 // Ask the shell in this session instead. Never fall back to simulated keys.
 fn open_shell_panel(uri: PCWSTR) -> bool {
+    // SAFETY: The three callers in this module pass `uri` from `w!`, so it is a static
+    // NUL-terminated string. The other strings are static or null.
     let result = unsafe {
         ShellExecuteW(
             None,
@@ -283,6 +303,9 @@ fn show_start() -> windows_core::Result<()> {
     const IMMERSIVE_SHELL: GUID = GUID::from_u128(0xc2f03a33_21f5_47fa_b4bb_156362a2f239);
     const LAUNCHER: GUID = GUID::from_u128(0x6f86e01c_c649_4d61_be23_f1322ddeca9d);
     const START_BUTTON: u32 = 11;
+    // SAFETY: The two GUIDs are constants that outlive the calls. `QueryService` returns an
+    // interface for the IID of `IImmersiveLauncher`, and its first method after `IUnknown` takes
+    // two 32-bit enum values, as in the ABI reference above.
     unsafe {
         let shell: IServiceProvider =
             CoCreateInstance(&IMMERSIVE_SHELL, None, CLSCTX_LOCAL_SERVER)?;
@@ -302,6 +325,8 @@ pub fn trigger_search() {
 }
 
 pub fn trigger_quick_settings() {
+    // SAFETY: `GetForegroundWindow` takes no arguments. Its result is kept only as a number to
+    // compare.
     let previous = unsafe { GetForegroundWindow() }.0 as isize;
     // The trailing slash selects Quick Settings.
     if !open_shell_panel(w!("ms-actioncenter:controlcenter/")) {
@@ -314,10 +339,14 @@ pub fn trigger_quick_settings() {
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
             let panel = crate::windows_enum::quick_settings_window();
+            // SAFETY: `GetForegroundWindow` takes no arguments and can be called from this worker
+            // thread.
             if unsafe { GetForegroundWindow() }.0 as isize != previous {
                 return;
             }
             if let Some(panel) = panel {
+                // SAFETY: `panel` is a handle value that `quick_settings_window` just found. If the
+                // panel closed since then, Windows returns false.
                 if !unsafe { SetForegroundWindow(panel) }.as_bool() {
                     log::debug!("Windows declined focus for Quick Settings");
                 }

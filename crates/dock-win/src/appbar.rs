@@ -58,6 +58,8 @@ impl AppBarBand {
                 uCallbackMessage: WM_APPBAR_NOTIFY,
                 ..Default::default()
             };
+            // SAFETY: `abd` is a live local with its true `cbSize`. `self.owner` is the window that
+            // gets the `WM_APPBAR_NOTIFY` messages, and that message carries no pointers.
             let ok = unsafe { SHAppBarMessage(ABM_NEW, &mut abd) };
             if ok == 0 {
                 log::warn!("SHAppBarMessage(ABM_NEW) returned 0");
@@ -101,6 +103,8 @@ impl AppBarBand {
             ..Default::default()
         };
 
+        // SAFETY: Both calls use the local `abd`, which has its true `cbSize` and is borrowed only
+        // for each call. Windows writes the position only into `abd.rc`.
         unsafe {
             SHAppBarMessage(ABM_QUERYPOS, &mut abd);
             // Adjust thickness cleanly after Explorer suggests available edge position.
@@ -127,6 +131,8 @@ impl AppBarBand {
             hWnd: self.owner,
             ..Default::default()
         };
+        // SAFETY: `abd` is a live local with its true `cbSize`. `ABM_REMOVE` needs only `hWnd`,
+        // which `apply` registered earlier, and Windows checks it.
         unsafe {
             SHAppBarMessage(ABM_REMOVE, &mut abd);
         }

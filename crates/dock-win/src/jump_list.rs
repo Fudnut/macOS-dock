@@ -78,6 +78,9 @@ unsafe fn take_string(value: PWSTR) -> Option<String> {
     if value.is_null() {
         return None;
     }
+    // SAFETY: The contract of this function gives it ownership of a NUL-terminated string from the
+    // COM task allocator. The text is copied before the one `CoTaskMemFree`, and `value` is not
+    // used after that.
     unsafe {
         let text = value.to_string().ok();
         CoTaskMemFree(Some(value.0.cast()));
@@ -92,6 +95,9 @@ fn app_id(app: &DockApp) -> Option<String> {
     if let Some(LaunchTarget::Packaged(id)) = &app.launch {
         return Some(id.clone());
     }
+    // SAFETY: The resolver vtable follows the ABI references at the top of the file. Each
+    // successful call stores a new task-allocated string in `id`, and `take_string` frees it once.
+    // `wide` and `item` outlive the calls that borrow them.
     unsafe {
         let resolver: IResolver = CoCreateInstance(&RESOLVER, None, CLSCTX_INPROC_SERVER).ok()?;
         let mut id = PWSTR::null();
@@ -130,6 +136,8 @@ impl Entry {
     // Invoke the shell object's default verb so task arguments, working
     // directory and elevation flags stay on the original shell link.
     fn default_command(&self) -> Result<(IContextMenu, u32)> {
+        // SAFETY: `menu` is created here and destroyed once, after the last call that uses it. The
+        // `windows` crate wrappers hold references to all COM objects for the calls.
         unsafe {
             let context: IContextMenu = self.object.cast().or_else(|_| {
                 self.object
@@ -152,6 +160,9 @@ impl Entry {
 
     pub fn invoke(&self, hwnd: HWND) -> Result<()> {
         let (context, offset) = self.default_command()?;
+        // SAFETY: The structure has its true `cbSize` and lives for the synchronous call. `offset`
+        // is below 0x7fff, so `lpVerb` is a command offset and not a string pointer, and `context`
+        // is the menu that issued it.
         unsafe {
             context.InvokeCommand(&CMINVOKECOMMANDINFO {
                 cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
@@ -165,6 +176,9 @@ impl Entry {
 }
 
 fn label(object: &IUnknown) -> Option<String> {
+    // SAFETY: `GetDisplayName` returns a task-allocated string, which `take_string` frees once.
+    // `wide` is NUL-terminated and outlives the load call, and `buf` is passed as a slice with its
+    // length.
     unsafe {
         if let Ok(item) = object.cast::<IShellItem>() {
             return take_string(item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?);
@@ -190,6 +204,9 @@ fn label(object: &IUnknown) -> Option<String> {
 // Compare targets and arguments, never just the display name. Excel, for
 // example, publishes the same workbook in both Pinned and Recent.
 fn destination(object: &IUnknown) -> Option<(String, String)> {
+    // SAFETY: `GetDisplayName` returns a task-allocated string, which `take_string` frees once.
+    // `path` and `args` are passed as slices with their lengths, and the null find data pointer is
+    // optional.
     unsafe {
         if let Ok(item) = object.cast::<IShellItem>() {
             return Some((
@@ -213,6 +230,8 @@ fn append(entries: &mut Vec<Entry>, group: &str, fetch: impl FnOnce(*mut *mut c_
     if fetch(&mut raw).is_err() || raw.is_null() {
         return;
     }
+    // SAFETY: All callers ask for `IObjectArray::IID`, so after a success the non-null `raw` is an
+    // `IObjectArray` with one reference that we own. `from_raw` takes that reference once.
     unsafe {
         let array = IObjectArray::from_raw(raw);
         for i in 0..array.GetCount().unwrap_or(0).min(12) {
@@ -232,6 +251,8 @@ fn append(entries: &mut Vec<Entry>, group: &str, fetch: impl FnOnce(*mut *mut c_
 fn show_recent() -> bool {
     let mut enabled = 1u32;
     let mut size = 4;
+    // SAFETY: `enabled` is 4 bytes and `size` says 4, so Windows cannot write past it.
+    // `RRF_RT_REG_DWORD` refuses other value types, and both strings are static.
     unsafe {
         let _ = RegGetValueW(
             HKEY_CURRENT_USER,
@@ -255,6 +276,8 @@ pub fn entries(app: &DockApp) -> Vec<Entry> {
 // the original elevation flag and using the system executable directly.
 fn resolve_powershell_task(entry: &Entry) {
     use windows::Win32::UI::Shell::{IShellLinkDataList, SLDF_RUNAS_USER};
+    // SAFETY: All calls go through COM interfaces that `entry.object` itself returned. `wide` is
+    // NUL-terminated and outlives `SetPath`, which copies the string.
     unsafe {
         let Ok(link) = entry.object.cast::<IShellLinkW>() else {
             return;
@@ -293,6 +316,9 @@ fn read(id: &str) -> Vec<Entry> {
     let wide = to_wide(id);
     let id = PCWSTR(wide.as_ptr());
     let mut entries = Vec::new();
+    // SAFETY: `id` points into `wide`, which lives until the function returns. The two private
+    // vtables and `Category` follow the ABI references at the top of the file. `take_string` runs
+    // only for kind 0, where the category holds a task-allocated name.
     unsafe {
         let auto = CoCreateInstance::<_, IAutomatic>(&AUTOMATIC, None, CLSCTX_INPROC_SERVER)
             .ok()

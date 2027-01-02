@@ -36,6 +36,9 @@ fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<IconBitmap> {
     if hbmp.0.is_null() {
         return None;
     }
+    // SAFETY: `bm` is a local `BITMAP` and its true size is passed. `bgra` holds `w * h * 4` bytes,
+    // which is exactly `h` lines of 32-bit pixels, and a 32-bit `BI_RGB` bitmap has no color table
+    // that could overrun `bmi`. `hdc` is created here and deleted once.
     unsafe {
         let mut bm = BITMAP::default();
         if GetObjectW(
@@ -120,6 +123,8 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmap> {
     if hicon.0.is_null() {
         return None;
     }
+    // SAFETY: `GetIconInfo` fails for an invalid `hicon`. On success it gives two new bitmaps that
+    // this function owns, and each is deleted once after its last use.
     unsafe {
         let mut info = ICONINFO::default();
         if GetIconInfo(hicon, &mut info).is_err() {
@@ -163,6 +168,8 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmap> {
 }
 
 fn extract_via_shell_item(parsing_name: &str, size_px: i32) -> Option<IconBitmap> {
+    // SAFETY: `wide` is NUL-terminated and outlives the parse call. `GetImage` gives a new bitmap
+    // that this function owns and deletes once, after `hbitmap_to_bgra` copied its pixels.
     unsafe {
         let wide = to_wide(parsing_name);
         let factory: IShellItemImageFactory =
@@ -191,6 +198,8 @@ fn extract_from_resource(file: &Path, index: i32, size_px: u32) -> Option<IconBi
     fixed[..wide.len()].copy_from_slice(&wide);
     let mut hicon = HICON::default();
     let mut icon_id = 0u32;
+    // SAFETY: `fixed` is NUL-terminated, because `wide` ends with NUL and fits in it. The icon
+    // slice has one element, so Windows writes one `HICON` and one ID into the two locals.
     let count = unsafe {
         PrivateExtractIconsW(
             &fixed,
@@ -204,6 +213,8 @@ fn extract_from_resource(file: &Path, index: i32, size_px: u32) -> Option<IconBi
     };
     if count > 0 && !hicon.0.is_null() {
         let bmp = hicon_to_bgra(hicon);
+        // SAFETY: `PrivateExtractIconsW` created `hicon` for this function, and the pixels are
+        // already copied. Nothing else holds the handle.
         unsafe {
             let _ = DestroyIcon(hicon);
         }
@@ -215,6 +226,9 @@ fn extract_from_resource(file: &Path, index: i32, size_px: u32) -> Option<IconBi
 
 fn extract_from_window(hwnd_val: isize) -> Option<IconBitmap> {
     let hwnd = HWND(hwnd_val as *mut c_void);
+    // SAFETY: `hwnd` is passed by value and checked by Windows. `res` is a local that is written
+    // only before `SendMessageTimeoutW` returns. The icons belong to the window, and
+    // `hicon_to_bgra` checks and copies them without destroying them.
     unsafe {
         for kind in [ICON_BIG, ICON_SMALL2] {
             let mut res = 0usize;
@@ -252,6 +266,8 @@ pub fn is_recycle_bin_full() -> bool {
         cbSize: size_of::<SHQUERYRBINFO>() as u32,
         ..Default::default()
     };
+    // SAFETY: The null root path selects all drives, and `info` is a live local with its true
+    // `cbSize`.
     unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() && info.i64NumItems > 0 }
 }
 

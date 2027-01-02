@@ -53,6 +53,8 @@ fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
     if pid == 0 {
         return (None, None);
     }
+    // SAFETY: `h` is opened here and closed once after its last use. `len` and `alen` hold the
+    // sizes of `buf` and `abuf` when those buffers are passed, so Windows writes only inside them.
     unsafe {
         let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
             return (None, None);
@@ -87,6 +89,8 @@ fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
 
 fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
+    // SAFETY: `DWMWA_CLOAKED` returns a 4-byte value. `cloaked` is a live `u32` and its size is
+    // passed.
     unsafe {
         DwmGetWindowAttribute(
             hwnd,
@@ -102,6 +106,8 @@ fn is_cloaked(hwnd: HWND) -> bool {
 /// Only transfer focus to the visible Windows panel owned by the system ShellHost.
 pub(crate) fn quick_settings_window() -> Option<HWND> {
     let mut pid = 0;
+    // SAFETY: The class name is a static string and `pid` is a live local. `hwnd` is only passed by
+    // value, and a panel that closes in between makes the calls fail.
     let panel = unsafe {
         let hwnd = FindWindowW(w!("ControlCenterWindow"), None).ok()?;
         if !IsWindowVisible(hwnd).as_bool() || is_cloaked(hwnd) {
@@ -118,6 +124,8 @@ pub(crate) fn quick_settings_window() -> Option<HWND> {
 
 fn window_class(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
+    // SAFETY: The wrapper passes the pointer and length of `buf`, so Windows cannot write past its
+    // 128 units.
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     if n > 0 {
         String::from_utf16_lossy(&buf[..n as usize])
@@ -127,11 +135,15 @@ fn window_class(hwnd: HWND) -> String {
 }
 
 fn window_title(hwnd: HWND) -> String {
+    // SAFETY: `hwnd` is passed by value and no pointer is involved. An invalid window gives a
+    // length of 0.
     let len = unsafe { GetWindowTextLengthW(hwnd) };
     if len <= 0 {
         return String::new();
     }
     let mut buf = vec![0u16; (len + 1) as usize];
+    // SAFETY: The wrapper passes the pointer and length of `buf`. If the title grew since the
+    // length call, Windows truncates it.
     let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
     if n > 0 {
         String::from_utf16_lossy(&buf[..n as usize])
@@ -163,6 +175,9 @@ struct EnumState {
 }
 
 unsafe extern "system" fn enum_windows_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    // SAFETY: `EnumWindows` passes back the `lparam` from `list_running_windows`, a pointer to its
+    // live `EnumState`. That function does not touch the state until the enumeration ends, so this
+    // is the only reference.
     unsafe {
         let state = &mut *(lparam.0 as *mut EnumState);
         if !IsWindowVisible(hwnd).as_bool() {
@@ -226,6 +241,8 @@ pub fn list_running_windows() -> Vec<RunningWindow> {
         own_pid: std::process::id(),
         out: Vec::new(),
     };
+    // SAFETY: `EnumWindows` calls `enum_windows_cb` only before it returns, on this thread, so the
+    // pointer to `state` stays valid. The callback casts it back to the same type.
     unsafe {
         let _ = EnumWindows(
             Some(enum_windows_cb),
@@ -237,6 +254,8 @@ pub fn list_running_windows() -> Vec<RunningWindow> {
 
 /// Resolves the root application HWND that currently holds foreground focus.
 pub fn foreground_app_hwnd() -> isize {
+    // SAFETY: All calls take and return window handles by value, and the code handles a null
+    // result. Windows checks a handle that became stale.
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
@@ -261,6 +280,8 @@ pub fn foreground_app_hwnd() -> isize {
 
 /// Returns true if a genuine fullscreen application (game, video player, F11 browser) covers `monitor`.
 pub fn is_fullscreen_on_monitor(monitor: Rect) -> bool {
+    // SAFETY: `fg` is checked for null and passed by value. `DWMWA_EXTENDED_FRAME_BOUNDS` returns a
+    // `RECT`. `r` is a live local of that type, and its size is passed. `pid` is a live local.
     unsafe {
         let fg = GetForegroundWindow();
         if fg.0.is_null() || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
