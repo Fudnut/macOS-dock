@@ -200,7 +200,7 @@ fn window_pid(hwnd: isize) -> Option<u32> {
 
 // Windows 11 APPBARMSGDATAV3 and WINNOTIFYICONIDENTIFIER have fixed wire layouts.
 fn valid_shell_request(kind: usize, data: &[u8]) -> bool {
-    let field = |i: usize| u32::from_le_bytes(data[i..i + 4].try_into().unwrap());
+    let field = |i: usize| u32::from_le_bytes([data[i], data[i + 1], data[i + 2], data[i + 3]]);
     match kind {
         DW_APPBAR if data.len() == 64 && field(0) == 40 => match field(40) {
             2 | 3 | 7 | 8 | 11 | 12 => field(12) <= 3, // edge

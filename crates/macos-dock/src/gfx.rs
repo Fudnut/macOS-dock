@@ -1697,7 +1697,10 @@ unsafe fn draw_gear_glyph(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one caller passes the drawing context, both texts and both brushes"
+)]
 unsafe fn draw_clock(
     dc: &ID2D1DeviceContext,
     dwrite: &IDWriteFactory,

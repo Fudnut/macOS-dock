@@ -1232,16 +1232,15 @@ impl DockApp {
     }
 
     fn is_over_app_strip(&self, x: f32, y: f32) -> bool {
-        if self.slots.is_empty() {
+        let (Some(first), Some(last)) = (self.slots.first(), self.slots.last()) else {
             return false;
-        }
+        };
+        let (first, last) = (first.hit_rect, last.hit_rect);
         let halo = if self.presence.target > 0.5 {
             10.0 * self.monitor.scale()
         } else {
             0.0
         };
-        let first = self.slots.first().expect("non-empty").hit_rect;
-        let last = self.slots.last().expect("non-empty").hit_rect;
         let mp = self.surface.middle_pill;
         if self.config.edge.is_vertical() {
             let min_y = first.y - halo;
@@ -1397,17 +1396,13 @@ impl DockApp {
             _ => None,
         };
 
-        let prev_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
-        if prev_vis {
-            let (showing_id, anchor_rc, popup_rc, in_popup) = {
-                let p = self.preview.as_ref().expect("visible preview");
-                (
-                    p.showing_app_id().map(str::to_string),
-                    p.anchor_rect(),
-                    p.screen_rect(),
-                    p.contains_screen_point(cx, cy),
-                )
-            };
+        if let Some(p) = self.preview.as_ref().filter(|p| p.is_visible()) {
+            let (showing_id, anchor_rc, popup_rc, in_popup) = (
+                p.showing_app_id().map(str::to_string),
+                p.anchor_rect(),
+                p.screen_rect(),
+                p.contains_screen_point(cx, cy),
+            );
 
             // 1. If the user deliberately rests on a *different* running app icon (not while
             //    actively inside the preview popup), switch cleanly after 320 ms.

@@ -459,6 +459,10 @@ pub fn place_popup_inward(
     Rect::from_xywh(x, y, popup_w, popup_h)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a point and three corners are eight plain coordinates"
+)]
 fn point_in_triangle(
     px: i64,
     py: i64,

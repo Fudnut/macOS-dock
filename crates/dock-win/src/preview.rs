@@ -386,6 +386,10 @@ impl HoverPreview {
         });
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the dock passes its current layout state in one call"
+    )]
     pub fn show(
         &mut self,
         app_id: &str,
