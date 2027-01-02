@@ -165,6 +165,53 @@ impl PinnedEntry {
     }
 }
 
+fn unpinned_app(win: &RunningWindow, id: String, is_foreground: bool) -> DockApp {
+    let name = win
+        .exe
+        .as_deref()
+        .map(pretty_exe_name)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("applicationframehost"))
+        .unwrap_or_else(|| {
+            if win.title.is_empty() {
+                "Window".into()
+            } else {
+                win.title.clone()
+            }
+        });
+    let (launch, icon, fallback) = if let Some(a) = &win.aumid {
+        (
+            Some(LaunchTarget::Packaged(a.clone())),
+            IconSource::Packaged(a.clone()),
+            Some(IconSource::Window(win.hwnd)),
+        )
+    } else if let Some(e) = &win.exe {
+        (
+            Some(LaunchTarget::Exe {
+                path: PathBuf::from(e),
+                args: String::new(),
+            }),
+            IconSource::File(PathBuf::from(e)),
+            Some(IconSource::Window(win.hwnd)),
+        )
+    } else {
+        (None, IconSource::Window(win.hwnd), None)
+    };
+
+    DockApp {
+        id,
+        name,
+        pinned: false,
+        pin_index: None,
+        launch,
+        icon,
+        fallback_icon: fallback,
+        windows: vec![win.clone()],
+        is_foreground,
+        exe: win.exe.clone(),
+        aumid: win.aumid.clone(),
+    }
+}
+
 /// Merges pinned entries with live running windows and optional places (Downloads / Recycle Bin).
 pub fn merge_items(
     pins: &[PinnedEntry],
@@ -220,50 +267,7 @@ pub fn merge_items(
                 existing.is_foreground = true;
             }
         } else {
-            let name = win
-                .exe
-                .as_deref()
-                .map(pretty_exe_name)
-                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("applicationframehost"))
-                .unwrap_or_else(|| {
-                    if win.title.is_empty() {
-                        "Window".into()
-                    } else {
-                        win.title.clone()
-                    }
-                });
-            let (launch, icon, fallback) = if let Some(a) = &win.aumid {
-                (
-                    Some(LaunchTarget::Packaged(a.clone())),
-                    IconSource::Packaged(a.clone()),
-                    Some(IconSource::Window(win.hwnd)),
-                )
-            } else if let Some(e) = &win.exe {
-                (
-                    Some(LaunchTarget::Exe {
-                        path: PathBuf::from(e),
-                        args: String::new(),
-                    }),
-                    IconSource::File(PathBuf::from(e)),
-                    Some(IconSource::Window(win.hwnd)),
-                )
-            } else {
-                (None, IconSource::Window(win.hwnd), None)
-            };
-
-            unpinned.push(DockApp {
-                id: group_key,
-                name,
-                pinned: false,
-                pin_index: None,
-                launch,
-                icon,
-                fallback_icon: fallback,
-                windows: vec![win.clone()],
-                is_foreground: is_fg,
-                exe: win.exe.clone(),
-                aumid: win.aumid.clone(),
-            });
+            unpinned.push(unpinned_app(win, group_key, is_fg));
         }
     }
 

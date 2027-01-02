@@ -19,8 +19,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, HGDIOBJ, InvalidateRect, PAINTSTRUCT,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, HDC, HGDIOBJ, InvalidateRect,
+    PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -78,6 +78,214 @@ fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let (changed, need_track) = PREVIEW_STATE.with(|s| {
+        let Ok(mut st) = s.try_borrow_mut() else {
+            return (false, false);
+        };
+        let need_t = !st.tracking_mouse;
+        st.tracking_mouse = true;
+        let mut hc = None;
+        let mut hclose = None;
+        for (i, c) in st.cards.iter().enumerate() {
+            if pt_in_rect(c.card_rect, x, y) {
+                hc = Some(i);
+                if pt_in_rect(c.close_rect, x, y) {
+                    hclose = Some(i);
+                }
+                break;
+            }
+        }
+        let diff = hc != st.hover_card || hclose != st.hover_close;
+        st.hover_card = hc;
+        st.hover_close = hclose;
+        (diff, need_t)
+    });
+    if need_track {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+    }
+    if changed {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn on_mouse_leave(hwnd: HWND) {
+    let changed = PREVIEW_STATE.with(|s| {
+        let Ok(mut st) = s.try_borrow_mut() else {
+            return false;
+        };
+        st.tracking_mouse = false;
+        let diff = st.hover_card.is_some() || st.hover_close.is_some();
+        st.hover_card = None;
+        st.hover_close = None;
+        diff
+    });
+    if changed {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn on_left_button_down(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let action = PREVIEW_STATE.with(|s| {
+        let Ok(st) = s.try_borrow() else {
+            return None;
+        };
+        for c in &st.cards {
+            if pt_in_rect(c.close_rect, x, y) {
+                return Some((true, c.hwnd));
+            }
+            if pt_in_rect(c.card_rect, x, y) {
+                return Some((false, c.hwnd));
+            }
+        }
+        None
+    });
+    if let Some((is_close, target_hwnd)) = action {
+        if is_close {
+            close_window(target_hwnd);
+        } else {
+            focus_window(target_hwnd);
+        }
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+fn paint_card(
+    hdc: HDC,
+    st: &PreviewState,
+    idx: usize,
+    c: &CardEntry,
+    card_rgb: u32,
+    card_hover_rgb: u32,
+) {
+    let close_hover_rgb = 0x003A3AE0; // red in BGR
+    unsafe {
+        let fill = CreateSolidBrush(COLORREF(if st.hover_card == Some(idx) {
+            card_hover_rgb
+        } else {
+            card_rgb
+        }));
+        FillRect(hdc, &c.card_rect, fill);
+        let _ = DeleteObject(HGDIOBJ(fill.0));
+
+        if st.hover_close == Some(idx) {
+            let rb = CreateSolidBrush(COLORREF(close_hover_rgb));
+            FillRect(hdc, &c.close_rect, rb);
+            let _ = DeleteObject(HGDIOBJ(rb.0));
+        }
+
+        let mut title_rc = RECT {
+            left: c.card_rect.left + 8,
+            top: c.card_rect.top + 2,
+            right: c.close_rect.left - 4,
+            bottom: c.card_rect.top + st.title_h,
+        };
+        let mut title_w = to_wide(&c.title);
+        DrawTextW(
+            hdc,
+            &mut title_w,
+            &mut title_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+
+        let mut x_rc = c.close_rect;
+        let mut x_txt = to_wide("×");
+        DrawTextW(
+            hdc,
+            &mut x_txt,
+            &mut x_rc,
+            DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER,
+        );
+    }
+}
+
+fn on_paint(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut client = RECT::default();
+        let _ = GetClientRect(hwnd, &mut client);
+
+        PREVIEW_STATE.with(|s| {
+            let Ok(st) = s.try_borrow() else {
+                return;
+            };
+            let bg_rgb = if st.light_theme {
+                0x00F3F3F3
+            } else {
+                0x00242220
+            };
+            let card_rgb = if st.light_theme {
+                0x00FFFFFF
+            } else {
+                0x002E2C2A
+            };
+            let card_hover_rgb = if st.light_theme {
+                0x00EAEAEA
+            } else {
+                0x003D3A37
+            };
+            let fg_rgb = if st.light_theme {
+                0x001A1A1A
+            } else {
+                0x00F2F2F2
+            };
+
+            let bg = CreateSolidBrush(COLORREF(bg_rgb));
+            FillRect(hdc, &client, bg);
+            let _ = DeleteObject(HGDIOBJ(bg.0));
+
+            let font_px = -((13.0 * st.scale).round() as i32).max(12);
+            let font = CreateFontW(
+                font_px,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD.0 as i32,
+                0,
+                0,
+                0,
+                windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
+                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
+                windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
+                0,
+                w!("Segoe UI"),
+            );
+            let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(fg_rgb));
+
+            for (idx, c) in st.cards.iter().enumerate() {
+                paint_card(hdc, &st, idx, c, card_rgb, card_hover_rgb);
+            }
+
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+        });
+
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
 unsafe extern "system" fn preview_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -86,201 +294,85 @@ unsafe extern "system" fn preview_wndproc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let (changed, need_track) = PREVIEW_STATE.with(|s| {
-                let Ok(mut st) = s.try_borrow_mut() else {
-                    return (false, false);
-                };
-                let need_t = !st.tracking_mouse;
-                st.tracking_mouse = true;
-                let mut hc = None;
-                let mut hclose = None;
-                for (i, c) in st.cards.iter().enumerate() {
-                    if pt_in_rect(c.card_rect, x, y) {
-                        hc = Some(i);
-                        if pt_in_rect(c.close_rect, x, y) {
-                            hclose = Some(i);
-                        }
-                        break;
-                    }
-                }
-                let diff = hc != st.hover_card || hclose != st.hover_close;
-                st.hover_card = hc;
-                st.hover_close = hclose;
-                (diff, need_t)
-            });
-            if need_track {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
-                }
-            }
-            if changed {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
+            on_mouse_move(hwnd, lparam);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let changed = PREVIEW_STATE.with(|s| {
-                let Ok(mut st) = s.try_borrow_mut() else {
-                    return false;
-                };
-                st.tracking_mouse = false;
-                let diff = st.hover_card.is_some() || st.hover_close.is_some();
-                st.hover_card = None;
-                st.hover_close = None;
-                diff
-            });
-            if changed {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
+            on_mouse_leave(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let action = PREVIEW_STATE.with(|s| {
-                let Ok(st) = s.try_borrow() else {
-                    return None;
-                };
-                for c in &st.cards {
-                    if pt_in_rect(c.close_rect, x, y) {
-                        return Some((true, c.hwnd));
-                    }
-                    if pt_in_rect(c.card_rect, x, y) {
-                        return Some((false, c.hwnd));
-                    }
-                }
-                None
-            });
-            if let Some((is_close, target_hwnd)) = action {
-                if is_close {
-                    close_window(target_hwnd);
-                } else {
-                    focus_window(target_hwnd);
-                }
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
-            }
+            on_left_button_down(hwnd, lparam);
             LRESULT(0)
         }
         WM_PAINT => {
-            unsafe {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                let mut client = RECT::default();
-                let _ = GetClientRect(hwnd, &mut client);
-
-                PREVIEW_STATE.with(|s| {
-                    let Ok(st) = s.try_borrow() else {
-                        return;
-                    };
-                    let bg_rgb = if st.light_theme {
-                        0x00F3F3F3
-                    } else {
-                        0x00242220
-                    };
-                    let card_rgb = if st.light_theme {
-                        0x00FFFFFF
-                    } else {
-                        0x002E2C2A
-                    };
-                    let card_hover_rgb = if st.light_theme {
-                        0x00EAEAEA
-                    } else {
-                        0x003D3A37
-                    };
-                    let close_hover_rgb = 0x003A3AE0; // red in BGR
-                    let fg_rgb = if st.light_theme {
-                        0x001A1A1A
-                    } else {
-                        0x00F2F2F2
-                    };
-
-                    let bg = CreateSolidBrush(COLORREF(bg_rgb));
-                    FillRect(hdc, &client, bg);
-                    let _ = DeleteObject(HGDIOBJ(bg.0));
-
-                    let font_px = -((13.0 * st.scale).round() as i32).max(12);
-                    let font = CreateFontW(
-                        font_px,
-                        0,
-                        0,
-                        0,
-                        FW_SEMIBOLD.0 as i32,
-                        0,
-                        0,
-                        0,
-                        windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
-                        windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-                        windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-                        windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
-                        0,
-                        w!("Segoe UI"),
-                    );
-                    let old_font = SelectObject(hdc, HGDIOBJ(font.0));
-                    SetBkMode(hdc, TRANSPARENT);
-                    SetTextColor(hdc, COLORREF(fg_rgb));
-
-                    for (idx, c) in st.cards.iter().enumerate() {
-                        let fill = CreateSolidBrush(COLORREF(if st.hover_card == Some(idx) {
-                            card_hover_rgb
-                        } else {
-                            card_rgb
-                        }));
-                        FillRect(hdc, &c.card_rect, fill);
-                        let _ = DeleteObject(HGDIOBJ(fill.0));
-
-                        if st.hover_close == Some(idx) {
-                            let rb = CreateSolidBrush(COLORREF(close_hover_rgb));
-                            FillRect(hdc, &c.close_rect, rb);
-                            let _ = DeleteObject(HGDIOBJ(rb.0));
-                        }
-
-                        let mut title_rc = RECT {
-                            left: c.card_rect.left + 8,
-                            top: c.card_rect.top + 2,
-                            right: c.close_rect.left - 4,
-                            bottom: c.card_rect.top + st.title_h,
-                        };
-                        let mut title_w = to_wide(&c.title);
-                        DrawTextW(
-                            hdc,
-                            &mut title_w,
-                            &mut title_rc,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
-                        );
-
-                        let mut x_rc = c.close_rect;
-                        let mut x_txt = to_wide("×");
-                        DrawTextW(
-                            hdc,
-                            &mut x_txt,
-                            &mut x_rc,
-                            DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER,
-                        );
-                    }
-
-                    SelectObject(hdc, old_font);
-                    let _ = DeleteObject(HGDIOBJ(font.0));
-                });
-
-                let _ = EndPaint(hwnd, &ps);
-            }
+            on_paint(hwnd);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn register_thumbnail(popup: HWND, source: isize, thumb_area: RECT) -> isize {
+    unsafe {
+        let mut thumb = 0isize;
+        if let Ok(t) = DwmRegisterThumbnail(popup, HWND(source as *mut c_void)) {
+            let src_size = DwmQueryThumbnailSourceSize(t).unwrap_or(SIZE { cx: 16, cy: 9 });
+            let dest = fit_aspect(thumb_area, src_size.cx.max(1), src_size.cy.max(1));
+            let props = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION
+                    | DWM_TNP_VISIBLE
+                    | DWM_TNP_OPACITY
+                    | DWM_TNP_SOURCECLIENTAREAONLY,
+                rcDestination: dest,
+                opacity: 255,
+                fVisible: BOOL(1),
+                fSourceClientAreaOnly: BOOL(0),
+                ..Default::default()
+            };
+            if DwmUpdateThumbnailProperties(t, &props).is_ok() {
+                thumb = t;
+            } else {
+                let _ = DwmUnregisterThumbnail(t);
+            }
+        }
+        thumb
+    }
+}
+
+fn card_entry(
+    popup: HWND,
+    w: &RunningWindow,
+    card_rect: RECT,
+    title_h: i32,
+    close_sz: i32,
+) -> CardEntry {
+    let close_rect = RECT {
+        left: card_rect.right - close_sz - 4,
+        top: card_rect.top + (title_h - close_sz).max(2) / 2,
+        right: card_rect.right - 4,
+        bottom: card_rect.top + (title_h - close_sz).max(2) / 2 + close_sz,
+    };
+
+    let thumb_area = RECT {
+        left: card_rect.left + 6,
+        top: card_rect.top + title_h + 2,
+        right: card_rect.right - 6,
+        bottom: card_rect.bottom - 6,
+    };
+
+    let thumb = register_thumbnail(popup, w.hwnd, thumb_area);
+
+    CardEntry {
+        hwnd: w.hwnd,
+        title: if w.title.is_empty() {
+            "Window".into()
+        } else {
+            w.title.clone()
+        },
+        card_rect,
+        close_rect,
+        thumb,
     }
 }
 
@@ -453,53 +545,7 @@ impl HoverPreview {
                     right: cx + card_w,
                     bottom: cy + card_h,
                 };
-                let close_rect = RECT {
-                    left: card_rect.right - close_sz - 4,
-                    top: card_rect.top + (title_h - close_sz).max(2) / 2,
-                    right: card_rect.right - 4,
-                    bottom: card_rect.top + (title_h - close_sz).max(2) / 2 + close_sz,
-                };
-
-                let thumb_area = RECT {
-                    left: card_rect.left + 6,
-                    top: card_rect.top + title_h + 2,
-                    right: card_rect.right - 6,
-                    bottom: card_rect.bottom - 6,
-                };
-
-                let mut thumb = 0isize;
-                if let Ok(t) = DwmRegisterThumbnail(self.hwnd, HWND(w.hwnd as *mut c_void)) {
-                    let src_size = DwmQueryThumbnailSourceSize(t).unwrap_or(SIZE { cx: 16, cy: 9 });
-                    let dest = fit_aspect(thumb_area, src_size.cx.max(1), src_size.cy.max(1));
-                    let props = DWM_THUMBNAIL_PROPERTIES {
-                        dwFlags: DWM_TNP_RECTDESTINATION
-                            | DWM_TNP_VISIBLE
-                            | DWM_TNP_OPACITY
-                            | DWM_TNP_SOURCECLIENTAREAONLY,
-                        rcDestination: dest,
-                        opacity: 255,
-                        fVisible: BOOL(1),
-                        fSourceClientAreaOnly: BOOL(0),
-                        ..Default::default()
-                    };
-                    if DwmUpdateThumbnailProperties(t, &props).is_ok() {
-                        thumb = t;
-                    } else {
-                        let _ = DwmUnregisterThumbnail(t);
-                    }
-                }
-
-                cards.push(CardEntry {
-                    hwnd: w.hwnd,
-                    title: if w.title.is_empty() {
-                        "Window".into()
-                    } else {
-                        w.title.clone()
-                    },
-                    card_rect,
-                    close_rect,
-                    thumb,
-                });
+                cards.push(card_entry(self.hwnd, w, card_rect, title_h, close_sz));
             }
 
             PREVIEW_STATE.with(|s| {

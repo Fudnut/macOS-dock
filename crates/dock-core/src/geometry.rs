@@ -271,6 +271,78 @@ pub fn side_pill_thickness(icon_size: f32, edge: DockEdge) -> f32 {
     }
 }
 
+const OUTER_MARGIN_L: f32 = 12.0;
+
+fn islands_canon_rects(
+    p: &LayoutParams,
+    s: f32,
+    mon: Rect,
+    max_span: i32,
+    pill_bottom: i32,
+    main_thick_px: i32,
+    side_thick_px: i32,
+) -> (Option<Rect>, Rect, Option<Rect>) {
+    let mon_len = mon.width();
+    let outer_margin_px = px(OUTER_MARGIN_L, s);
+    let min_island_gap_px = px(10.0, s);
+
+    let left_w = if p.left_len > 0.0 {
+        px(p.left_len, s).min(max_span / 3)
+    } else {
+        0
+    };
+    let right_w = if p.right_len > 0.0 {
+        px(p.right_len, s).min(max_span / 3)
+    } else {
+        0
+    };
+
+    let left_canon = if left_w > 0 {
+        let x0 = mon.left + outer_margin_px;
+        Some(Rect::new(
+            x0,
+            pill_bottom - side_thick_px,
+            x0 + left_w,
+            pill_bottom,
+        ))
+    } else {
+        None
+    };
+    let right_canon = if right_w > 0 {
+        let x1 = mon.right - outer_margin_px;
+        Some(Rect::new(
+            x1 - right_w,
+            pill_bottom - side_thick_px,
+            x1,
+            pill_bottom,
+        ))
+    } else {
+        None
+    };
+
+    let avail_left = left_canon.map_or(mon.left + outer_margin_px, |r| r.right + min_island_gap_px);
+    let avail_right =
+        right_canon.map_or(mon.right - outer_margin_px, |r| r.left - min_island_gap_px);
+    let avail_mid = (avail_right - avail_left).max(80);
+    let mid_w = px(p.middle_len, s).min(avail_mid);
+
+    // Center middle island on the monitor if it fits between side islands; otherwise center in available room.
+    let ideal_left = mon.left + (mon_len - mid_w) / 2;
+    let mid_left = if ideal_left >= avail_left && ideal_left + mid_w <= avail_right {
+        ideal_left
+    } else {
+        avail_left + (avail_mid - mid_w) / 2
+    };
+    let mid_canon = Rect::new(
+        mid_left,
+        pill_bottom - main_thick_px,
+        mid_left + mid_w,
+        pill_bottom,
+    );
+
+    (left_canon, mid_canon, right_canon)
+}
+
 /// Computes the outer overlay window rectangle and pill rectangles in window-local coordinates.
 pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
     let s = p.scale.max(0.5);
@@ -307,8 +379,7 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
     let window_rect = edge_axes_back(win_canon, p.edge);
 
     // Compute pill rects in canonical space first, then transform into screen and window-local coordinates.
-    let outer_margin_px = px(12.0, s);
-    let min_island_gap_px = px(10.0, s);
+    let outer_margin_px = px(OUTER_MARGIN_L, s);
     let max_span = (mon_len - outer_margin_px * 2).max(120);
 
     let to_local = |canon: Rect| -> RectF {
@@ -323,7 +394,7 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
 
     let pill_bottom = win_canon.bottom - edge_gap_px;
 
-    match p.style {
+    let (left_canon, mid_canon, right_canon) = match p.style {
         DockStyle::Unified => {
             let sep_l = 14.0;
             let mut total_l = p.middle_len;
@@ -341,80 +412,26 @@ pub fn compute_surface_layout(p: &LayoutParams) -> DockSurfaceLayout {
                 left + pill_len,
                 pill_bottom,
             );
-            DockSurfaceLayout {
-                window_rect,
-                reserved_thickness,
-                left_pill: None,
-                middle_pill: to_local(canon),
-                right_pill: None,
-                headroom_px: headroom_px as f32,
-            }
+            (None, canon, None)
         }
-        DockStyle::Islands => {
-            let left_w = if p.left_len > 0.0 {
-                px(p.left_len, s).min(max_span / 3)
-            } else {
-                0
-            };
-            let right_w = if p.right_len > 0.0 {
-                px(p.right_len, s).min(max_span / 3)
-            } else {
-                0
-            };
+        DockStyle::Islands => islands_canon_rects(
+            p,
+            s,
+            mon,
+            max_span,
+            pill_bottom,
+            main_thick_px,
+            side_thick_px,
+        ),
+    };
 
-            let left_canon = if left_w > 0 {
-                let x0 = mon.left + outer_margin_px;
-                Some(Rect::new(
-                    x0,
-                    pill_bottom - side_thick_px,
-                    x0 + left_w,
-                    pill_bottom,
-                ))
-            } else {
-                None
-            };
-            let right_canon = if right_w > 0 {
-                let x1 = mon.right - outer_margin_px;
-                Some(Rect::new(
-                    x1 - right_w,
-                    pill_bottom - side_thick_px,
-                    x1,
-                    pill_bottom,
-                ))
-            } else {
-                None
-            };
-
-            let avail_left =
-                left_canon.map_or(mon.left + outer_margin_px, |r| r.right + min_island_gap_px);
-            let avail_right =
-                right_canon.map_or(mon.right - outer_margin_px, |r| r.left - min_island_gap_px);
-            let avail_mid = (avail_right - avail_left).max(80);
-            let mid_w = px(p.middle_len, s).min(avail_mid);
-
-            // Center middle island on the monitor if it fits between side islands; otherwise center in available room.
-            let ideal_left = mon.left + (mon_len - mid_w) / 2;
-            let mid_left = if ideal_left >= avail_left && ideal_left + mid_w <= avail_right {
-                ideal_left
-            } else {
-                avail_left + (avail_mid - mid_w) / 2
-            };
-            let mid_canon = Rect::new(
-                mid_left,
-                pill_bottom - main_thick_px,
-                mid_left + mid_w,
-                pill_bottom,
-            );
-
-            DockSurfaceLayout {
-                window_rect,
-                reserved_thickness,
-                left_pill: left_canon.map(to_local),
-                middle_pill: to_local(mid_canon),
-                right_pill: right_canon.map(to_local),
-                headroom_px: headroom_px as f32,
-            }
-        }
+    DockSurfaceLayout {
+        window_rect,
+        reserved_thickness,
+        left_pill: left_canon.map(to_local),
+        middle_pill: to_local(mid_canon),
+        right_pill: right_canon.map(to_local),
+        headroom_px: headroom_px as f32,
     }
 }
 
@@ -523,7 +540,7 @@ pub fn point_in_preview_corridor(
     let acy = (anchor.top + anchor.bottom) / 2;
     let tri_pad = 24;
 
-    match edge {
+    let (bridge, apex, base_a, base_b) = match edge {
         DockEdge::Top => {
             let bridge = Rect::new(
                 anchor.left - anchor_pad,
@@ -531,17 +548,12 @@ pub fn point_in_preview_corridor(
                 anchor.right + anchor_pad,
                 popup.bottom + popup_pad,
             );
-            bridge.contains(x, y)
-                || point_in_triangle(
-                    x as i64,
-                    y as i64,
-                    acx as i64,
-                    anchor.top as i64,
-                    (popup.left - tri_pad) as i64,
-                    popup.top as i64,
-                    (popup.right + tri_pad) as i64,
-                    popup.top as i64,
-                )
+            (
+                bridge,
+                (acx, anchor.top),
+                (popup.left - tri_pad, popup.top),
+                (popup.right + tri_pad, popup.top),
+            )
         }
         DockEdge::Bottom => {
             let bridge = Rect::new(
@@ -550,17 +562,12 @@ pub fn point_in_preview_corridor(
                 anchor.right + anchor_pad,
                 anchor.bottom,
             );
-            bridge.contains(x, y)
-                || point_in_triangle(
-                    x as i64,
-                    y as i64,
-                    acx as i64,
-                    anchor.bottom as i64,
-                    (popup.left - tri_pad) as i64,
-                    popup.bottom as i64,
-                    (popup.right + tri_pad) as i64,
-                    popup.bottom as i64,
-                )
+            (
+                bridge,
+                (acx, anchor.bottom),
+                (popup.left - tri_pad, popup.bottom),
+                (popup.right + tri_pad, popup.bottom),
+            )
         }
         DockEdge::Left => {
             let bridge = Rect::new(
@@ -569,17 +576,12 @@ pub fn point_in_preview_corridor(
                 popup.right + popup_pad,
                 anchor.bottom + anchor_pad,
             );
-            bridge.contains(x, y)
-                || point_in_triangle(
-                    x as i64,
-                    y as i64,
-                    anchor.left as i64,
-                    acy as i64,
-                    popup.left as i64,
-                    (popup.top - tri_pad) as i64,
-                    popup.left as i64,
-                    (popup.bottom + tri_pad) as i64,
-                )
+            (
+                bridge,
+                (anchor.left, acy),
+                (popup.left, popup.top - tri_pad),
+                (popup.left, popup.bottom + tri_pad),
+            )
         }
         DockEdge::Right => {
             let bridge = Rect::new(
@@ -588,19 +590,26 @@ pub fn point_in_preview_corridor(
                 anchor.right,
                 anchor.bottom + anchor_pad,
             );
-            bridge.contains(x, y)
-                || point_in_triangle(
-                    x as i64,
-                    y as i64,
-                    anchor.right as i64,
-                    acy as i64,
-                    popup.right as i64,
-                    (popup.top - tri_pad) as i64,
-                    popup.right as i64,
-                    (popup.bottom + tri_pad) as i64,
-                )
+            (
+                bridge,
+                (anchor.right, acy),
+                (popup.right, popup.top - tri_pad),
+                (popup.right, popup.bottom + tri_pad),
+            )
         }
-    }
+    };
+
+    bridge.contains(x, y)
+        || point_in_triangle(
+            x as i64,
+            y as i64,
+            apex.0 as i64,
+            apex.1 as i64,
+            base_a.0 as i64,
+            base_a.1 as i64,
+            base_b.0 as i64,
+            base_b.1 as i64,
+        )
 }
 
 /// Returns the monitor work area remaining after reserving `thickness` pixels along `edge`.

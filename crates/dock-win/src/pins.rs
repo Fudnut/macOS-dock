@@ -250,8 +250,7 @@ fn friendly_aumid_name(aumid: &str) -> String {
     tail.trim_start_matches("Windows").to_string()
 }
 
-/// Imports the current Windows 11 taskbar pins (shortcuts + Store apps) in Taskband order.
-pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
+fn sorted_taskbar_lnks() -> Vec<PathBuf> {
     let mut lnk_files: Vec<PathBuf> = Vec::new();
     if let Some(dir) = taskbar_pin_folder()
         && let Ok(entries) = std::fs::read_dir(&dir)
@@ -264,65 +263,99 @@ pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
         }
     }
     lnk_files.sort();
+    lnk_files
+}
+
+fn push_lnk(path: &Path, out: &mut Vec<PinnedEntry>, seen_aumids: &mut Vec<String>) {
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "App".into());
+    let info = resolve_lnk(path);
+    if info.target.is_none() && info.aumid.is_none() {
+        return;
+    }
+    if let Some(ref target) = info.target
+        && !Path::new(target).exists()
+        && info.aumid.is_none()
+    {
+        return;
+    }
+    if let Some(ref a) = info.aumid {
+        seen_aumids.push(a.to_ascii_lowercase());
+    }
+    out.push(PinnedEntry {
+        id: format!("lnk:{}", path.to_string_lossy().to_ascii_lowercase()),
+        name,
+        kind: PinnedKind::Link {
+            path: path.to_string_lossy().into_owned(),
+        },
+        exe: info.target.map(|t| t.to_ascii_lowercase()),
+        aumid: info.aumid,
+        icon_path: info.icon_path,
+        icon_index: info.icon_index,
+    });
+}
+
+fn best_lnk_match(lnk_files: &[PathBuf], used: &[bool], texts: &[String]) -> Option<usize> {
+    let mut best_lnk: Option<(usize, usize)> = None;
+    for (idx, p) in lnk_files.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        let Some(fname) = p
+            .file_name()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        else {
+            continue;
+        };
+        if texts
+            .iter()
+            .any(|t| t.to_ascii_lowercase().ends_with(&fname))
+            && best_lnk.is_none_or(|(_, blen)| fname.len() > blen)
+        {
+            best_lnk = Some((idx, fname.len()));
+        }
+    }
+    best_lnk.map(|(idx, _)| idx)
+}
+
+fn exe_pin(id: &str, name: &str, exe: &Path) -> PinnedEntry {
+    PinnedEntry {
+        id: id.into(),
+        name: name.into(),
+        kind: PinnedKind::Exe {
+            path: exe.to_string_lossy().into_owned(),
+            args: String::new(),
+        },
+        exe: Some(exe.to_string_lossy().to_ascii_lowercase()),
+        aumid: None,
+        icon_path: None,
+        icon_index: 0,
+    }
+}
+
+fn push_default_pins(out: &mut Vec<PinnedEntry>) {
+    if let Some(explorer) = crate::explorer_path().filter(|p| p.is_file()) {
+        out.push(exe_pin("default:explorer", "File Explorer", &explorer));
+    }
+    if let Some(notepad) = crate::system_file("notepad.exe").filter(|p| p.is_file()) {
+        out.push(exe_pin("default:notepad", "Notepad", &notepad));
+    }
+}
+
+/// Imports the current Windows 11 taskbar pins (shortcuts + Store apps) in Taskband order.
+pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
+    let lnk_files = sorted_taskbar_lnks();
 
     let mut used = vec![false; lnk_files.len()];
     let mut out = Vec::new();
     let mut seen_aumids: Vec<String> = Vec::new();
 
-    let push_lnk = |path: &Path, out: &mut Vec<PinnedEntry>, seen_aumids: &mut Vec<String>| {
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "App".into());
-        let info = resolve_lnk(path);
-        if info.target.is_none() && info.aumid.is_none() {
-            return;
-        }
-        if let Some(ref target) = info.target
-            && !Path::new(target).exists()
-            && info.aumid.is_none()
-        {
-            return;
-        }
-        if let Some(ref a) = info.aumid {
-            seen_aumids.push(a.to_ascii_lowercase());
-        }
-        out.push(PinnedEntry {
-            id: format!("lnk:{}", path.to_string_lossy().to_ascii_lowercase()),
-            name,
-            kind: PinnedKind::Link {
-                path: path.to_string_lossy().into_owned(),
-            },
-            exe: info.target.map(|t| t.to_ascii_lowercase()),
-            aumid: info.aumid,
-            icon_path: info.icon_path,
-            icon_index: info.icon_index,
-        });
-    };
-
     // Match Taskband order first.
     let blob = read_taskband_favorites();
     for texts in parse_taskband_records(&blob) {
-        let mut best_lnk: Option<(usize, usize)> = None;
-        for (idx, p) in lnk_files.iter().enumerate() {
-            if used[idx] {
-                continue;
-            }
-            let Some(fname) = p
-                .file_name()
-                .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            else {
-                continue;
-            };
-            if texts
-                .iter()
-                .any(|t| t.to_ascii_lowercase().ends_with(&fname))
-                && best_lnk.is_none_or(|(_, blen)| fname.len() > blen)
-            {
-                best_lnk = Some((idx, fname.len()));
-            }
-        }
-        if let Some((idx, _)) = best_lnk {
+        if let Some(idx) = best_lnk_match(&lnk_files, &used, &texts) {
             used[idx] = true;
             push_lnk(&lnk_files[idx], &mut out, &mut seen_aumids);
             continue;
@@ -360,34 +393,7 @@ pub fn import_windows_taskbar_pins() -> Vec<PinnedEntry> {
 
     // Fallback default pins if the taskbar had none (e.g., fresh Windows account).
     if out.is_empty() {
-        if let Some(explorer) = crate::explorer_path().filter(|p| p.is_file()) {
-            out.push(PinnedEntry {
-                id: "default:explorer".into(),
-                name: "File Explorer".into(),
-                kind: PinnedKind::Exe {
-                    path: explorer.to_string_lossy().into_owned(),
-                    args: String::new(),
-                },
-                exe: Some(explorer.to_string_lossy().to_ascii_lowercase()),
-                aumid: None,
-                icon_path: None,
-                icon_index: 0,
-            });
-        }
-        if let Some(notepad) = crate::system_file("notepad.exe").filter(|p| p.is_file()) {
-            out.push(PinnedEntry {
-                id: "default:notepad".into(),
-                name: "Notepad".into(),
-                kind: PinnedKind::Exe {
-                    path: notepad.to_string_lossy().into_owned(),
-                    args: String::new(),
-                },
-                exe: Some(notepad.to_string_lossy().to_ascii_lowercase()),
-                aumid: None,
-                icon_path: None,
-                icon_index: 0,
-            });
-        }
+        push_default_pins(&mut out);
     }
 
     out
@@ -421,19 +427,8 @@ pub fn pinned_entry_from_file(path: &Path) -> Option<PinnedEntry> {
         });
     }
     if ext == "exe" {
-        let s = path.to_string_lossy().into_owned();
-        return Some(PinnedEntry {
-            id: format!("exe:{}", s.to_ascii_lowercase()),
-            name,
-            kind: PinnedKind::Exe {
-                path: s.clone(),
-                args: String::new(),
-            },
-            exe: Some(s.to_ascii_lowercase()),
-            aumid: None,
-            icon_path: None,
-            icon_index: 0,
-        });
+        let id = format!("exe:{}", path.to_string_lossy().to_ascii_lowercase());
+        return Some(exe_pin(&id, &name, path));
     }
     let _ = w!("unused");
     None
