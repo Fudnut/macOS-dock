@@ -1,10 +1,13 @@
 //! Persistent TOML configuration for macOS-dock.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::geometry::DockEdge;
 use crate::magnify::MagnifyStrength;
+
+const MAX_VISIBLE_TRAY_ICONS: usize = 6;
 
 /// Visual layout style of the dock.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -100,6 +103,7 @@ pub struct DockConfig {
     pub pins_imported: bool,
     /// User-ordered list of pinned apps.
     pub pinned_apps: Vec<PinnedEntry>,
+    pub tray_icons: BTreeMap<String, bool>,
 }
 
 impl Default for DockConfig {
@@ -124,6 +128,7 @@ impl Default for DockConfig {
             start_with_windows: false,
             pins_imported: false,
             pinned_apps: Vec::new(),
+            tray_icons: BTreeMap::new(),
         }
     }
 }
@@ -134,6 +139,22 @@ impl DockConfig {
         self.icon_size = self.icon_size.clamp(32.0, 72.0);
         self.edge_gap = self.edge_gap.clamp(0.0, 16.0);
         self.corner_radius = self.corner_radius.clamp(8.0, 28.0);
+    }
+
+    pub fn shows_tray_icon(&self, id: &str, index: usize) -> bool {
+        self.tray_icons
+            .get(id)
+            .copied()
+            .unwrap_or(index < MAX_VISIBLE_TRAY_ICONS)
+    }
+
+    pub fn choose_tray_icon(&mut self, present: &[&str], id: &str, shown: bool) {
+        let mut current = BTreeMap::new();
+        for (i, p) in present.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            *current.entry(p.to_string()).or_insert(false) |= self.shows_tray_icon(p, i);
+        }
+        self.tray_icons.extend(current);
+        self.tray_icons.insert(id.to_string(), shown);
     }
 
     /// Returns the configuration directory (`%APPDATA%\macOS-dock` or `MACOS_DOCK_CONFIG_DIR`).
@@ -217,10 +238,28 @@ mod tests {
             icon_path: None,
             icon_index: 0,
         });
+        cfg.choose_tray_icon(&["a.exe"], "a.exe", false);
         cfg.save_to(&dir).expect("save config");
         let loaded = DockConfig::load_from(&dir).expect("load config");
         assert_eq!(loaded, cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tray_choice_keeps_the_other_icons_in_place() {
+        let mut cfg = DockConfig::default();
+        assert!(cfg.shows_tray_icon("f", 5));
+        assert!(!cfg.shows_tray_icon("g", 6));
+        cfg.choose_tray_icon(
+            &["a", "b", "c", "d", "e", "f", "g", "h", "a", ""],
+            "g",
+            true,
+        );
+        assert!(cfg.shows_tray_icon("g", 6));
+        assert!(cfg.shows_tray_icon("a", 7));
+        assert!(!cfg.shows_tray_icon("h", 0));
+        assert_eq!(cfg.tray_icons.get("a"), Some(&true));
+        assert!(!cfg.tray_icons.contains_key(""));
     }
 
     #[test]

@@ -49,7 +49,7 @@ fn explorer_id_requires_the_windows_binary() {
     );
 }
 
-fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
+pub(crate) fn process_exe_and_aumid(pid: u32) -> (Option<String>, Option<String>) {
     if pid == 0 {
         return (None, None);
     }

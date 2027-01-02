@@ -7,8 +7,9 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use dock_core::tray_wire::{
@@ -32,11 +33,13 @@ use windows::core::{PCWSTR, w};
 use crate::icons::{IconBitmap, hicon_to_bgra};
 use crate::taskbar::find_explorer_primary_tray;
 use crate::to_wide;
+use crate::windows_enum::process_exe_and_aumid;
 
 /// One live notification-area tray icon hosted by our dock.
 #[derive(Clone, Debug)]
 pub struct TrayIconEntry {
     pub key: TrayKey,
+    pub id: String,
     pub hwnd: isize,
     pub owner_pid: u32,
     pub uid: u32,
@@ -51,7 +54,6 @@ pub struct TrayIconEntry {
 struct TrayShared {
     icons: Mutex<Vec<TrayIconEntry>>,
     index: Mutex<HashMap<TrayKey, usize>>,
-    generation: AtomicU64,
     notify_hwnd: Mutex<Option<isize>>,
     notify_msg: u32,
 }
@@ -67,7 +69,6 @@ impl TrayShared {
     }
 
     fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(h) = *self.notify_hwnd.lock() {
             // SAFETY: The message goes to the thread that owns the dock window and has zero
             // parameters, so no pointer crosses threads. If the window is gone, the post fails.
@@ -140,6 +141,7 @@ impl TrayShared {
                     let pos = list.len();
                     list.push(TrayIconEntry {
                         key,
+                        id: tray_icon_id(key, owner_pid),
                         hwnd: pkt.hwnd,
                         owner_pid,
                         uid: pkt.uid,
@@ -193,6 +195,20 @@ thread_local! {
 const TIMER_SWEEP: usize = 1;
 const TIMER_ZORDER: usize = 2;
 const TIMER_INITIAL_BROADCAST: usize = 3;
+
+fn tray_icon_id(key: TrayKey, owner_pid: u32) -> String {
+    match key {
+        TrayKey::Guid(guid) => format!("guid:{:032x}", u128::from_be_bytes(guid)),
+        TrayKey::HwndUid(..) => process_exe_and_aumid(owner_pid)
+            .0
+            .and_then(|exe| {
+                Path::new(&exe)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().to_lowercase())
+            })
+            .unwrap_or_default(),
+    }
+}
 
 fn window_pid(hwnd: isize) -> Option<u32> {
     let mut pid = 0;
@@ -489,10 +505,6 @@ impl TrayHost {
 
     pub fn set_notify_hwnd(&self, hwnd: Option<isize>) {
         *self.shared.notify_hwnd.lock() = hwnd;
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.shared.generation.load(Ordering::Relaxed)
     }
 
     /// Returns all currently visible tray icons with valid bitmaps.

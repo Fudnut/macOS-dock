@@ -18,7 +18,7 @@ use dock_core::magnify::{
 };
 use dock_core::model::{
     ClickDecision, DockItem, IconSource, app_to_pinned_entry, decide_left_click, merge_items,
-    reorder_pins,
+    move_app_to_pin, reorder_pins,
 };
 use dock_core::tray_wire::TrayClick;
 use dock_win::actions::{
@@ -61,7 +61,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::gfx::{DockRenderer, FrameDraw};
-use crate::menu::{AppMenuAction, DockMenuAction, show_app_menu, show_dock_menu};
+use crate::menu::{AppMenuAction, DockMenuAction, TrayMenuItem, show_app_menu, show_dock_menu};
 use crate::settings_ui::{
     WM_SETTINGS_CHANGED, WM_SETTINGS_QUIT, WM_SETTINGS_REIMPORT_PINS, open_settings_window,
     take_updated_config,
@@ -76,8 +76,6 @@ const TIMER_ANIM: usize = 1;
 const TIMER_REFRESH: usize = 2;
 const TIMER_STATUS: usize = 3;
 const TIMER_EDGE_SENSOR: usize = 4;
-
-const MAX_VISIBLE_TRAY_ICONS: usize = 6;
 
 /// Interactive target hit-tested under the pointer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -102,8 +100,7 @@ pub struct RenderedSlot {
 }
 
 struct DragState {
-    slot_idx: usize,
-    pin_idx: usize,
+    app_id: String,
     start_x: f32,
     start_y: f32,
     cur_x: f32,
@@ -132,6 +129,8 @@ pub struct DockApp {
 
     items: Vec<DockItem>,
     tray_icons: Vec<TrayIconEntry>,
+    tray_overflow: Vec<TrayIconEntry>,
+    tray_gen: u64,
     foreground_hwnd: isize,
     fullscreen_active: bool,
 
@@ -243,7 +242,7 @@ impl DockApp {
         );
 
         app.refresh_windows();
-        app.tray_icons = app.tray_host.snapshot();
+        app.refresh_tray();
         app.apply_shell_integrations();
         app.relayout_and_render(true);
 
@@ -347,6 +346,8 @@ impl DockApp {
             status,
             items: Vec::new(),
             tray_icons: Vec::new(),
+            tray_overflow: Vec::new(),
+            tray_gen: 0,
             foreground_hwnd: 0,
             fullscreen_active: false,
             surface: dummy_surface,
@@ -484,6 +485,18 @@ impl DockApp {
         items_changed || fs_changed
     }
 
+    fn refresh_tray(&mut self) {
+        let (shown, overflow): (Vec<_>, Vec<_>) = self
+            .tray_host
+            .snapshot()
+            .into_iter()
+            .enumerate()
+            .partition(|(i, t)| self.config.shows_tray_icon(&t.id, *i));
+        self.tray_icons = shown.into_iter().map(|(_, t)| t).collect();
+        self.tray_overflow = overflow.into_iter().map(|(_, t)| t).collect();
+        self.tray_gen = self.tray_gen.wrapping_add(1);
+    }
+
     fn section_lengths_logical(&self, middle_len_logical: f32) -> (f32, f32, f32) {
         let vert = self.config.edge.is_vertical();
         let left_len = if self.config.show_start_search {
@@ -493,11 +506,12 @@ impl DockApp {
         };
 
         let right_len = if self.config.show_tray_and_clock {
-            let visible_tray = self.tray_icons.len().min(MAX_VISIBLE_TRAY_ICONS);
-            let has_overflow = self.tray_icons.len() > MAX_VISIBLE_TRAY_ICONS;
+            let visible_tray = self.tray_icons.len();
+            let has_overflow = !self.tray_overflow.is_empty();
+            let has_tray = visible_tray > 0 || has_overflow;
             if vert {
                 let tray_rows = visible_tray.div_ceil(2) as f32;
-                let tray_h = if visible_tray > 0 {
+                let tray_h = if has_tray {
                     tray_rows * 24.0 + if has_overflow { 20.0 } else { 0.0 } + 10.0
                 } else {
                     0.0
@@ -507,7 +521,7 @@ impl DockApp {
             } else {
                 let tray_w = visible_tray as f32 * 24.0
                     + if has_overflow { 20.0 } else { 0.0 }
-                    + if visible_tray > 0 { 10.0 } else { 0.0 };
+                    + if has_tray { 10.0 } else { 0.0 };
                 // Horizontal right section: tray strip + vol + net + clock + settings gear + padding
                 tray_w + 28.0 + 26.0 + 82.0 + 28.0 + 16.0
             }
@@ -517,6 +531,15 @@ impl DockApp {
         };
 
         (left_len, middle_len_logical, right_len)
+    }
+
+    fn active_drag(&self) -> Option<(usize, &DragState)> {
+        let d = self.drag.as_ref().filter(|d| d.active)?;
+        let idx = self
+            .items
+            .iter()
+            .position(|i| matches!(i, DockItem::App(a) if a.id == d.app_id))?;
+        Some((idx, d))
     }
 
     /// Applies a tight kernel-level Win32 `SetWindowRgn` covering ONLY the visible glass pill(s),
@@ -576,9 +599,8 @@ impl DockApp {
             }
         }
 
-        if let Some(ref d) = self.drag
-            && d.active
-            && let Some(slot) = self.slots.get(d.slot_idx)
+        if let Some((idx, d)) = self.active_drag()
+            && let Some(slot) = self.slots.get(idx)
         {
             push_rect(
                 RectF::new(
@@ -931,8 +953,8 @@ impl DockApp {
 
         if let Some(rb) = right_box {
             if self.config.show_tray_and_clock {
-                let visible_tray = self.tray_icons.len().min(MAX_VISIBLE_TRAY_ICONS);
-                let has_overflow = self.tray_icons.len() > MAX_VISIBLE_TRAY_ICONS;
+                let visible_tray = self.tray_icons.len();
+                let has_overflow = !self.tray_overflow.is_empty();
 
                 if self.config.edge.is_vertical() {
                     self.layout_tray_vertical(rb, visible_tray, has_overflow);
@@ -957,7 +979,7 @@ impl DockApp {
         let cell = 24.0 * s;
 
         let mut y = rb.y + 8.0 * s;
-        if visible_tray > 0 {
+        if visible_tray > 0 || has_overflow {
             let col0 = rb.center_x() - cell;
             for i in 0..visible_tray {
                 let cx = col0 + (i % 2) as f32 * cell;
@@ -1001,7 +1023,7 @@ impl DockApp {
             self.tray_overflow_btn = Some(RectF::new(x, cy - 11.0 * s, 18.0 * s, 22.0 * s));
             x += 20.0 * s;
         }
-        if visible_tray > 0 {
+        if visible_tray > 0 || has_overflow {
             x += 6.0 * s;
         }
         self.volume_btn = Some(RectF::new(x, cy - 14.0 * s, 26.0 * s, 28.0 * s));
@@ -1117,11 +1139,7 @@ impl DockApp {
 
         let hover_caption_owned = self.hover_caption();
 
-        let dragging_slot = self
-            .drag
-            .as_ref()
-            .filter(|d| d.active)
-            .map(|d| (d.slot_idx, d.cur_x, d.cur_y));
+        let dragging_slot = self.active_drag().map(|(idx, d)| (idx, d.cur_x, d.cur_y));
 
         let frame = FrameDraw {
             width: self.surface.window_rect.width().max(1) as u32,
@@ -1144,7 +1162,7 @@ impl DockApp {
             item_keys: &item_key_list,
             item_bitmaps: &item_bitmaps,
             dragging_slot,
-            tray_gen: self.tray_host.generation(),
+            tray_gen: self.tray_gen,
             tray_icons: &tray_draw,
             tray_overflow_btn: self.tray_overflow_btn,
             volume_btn: self.volume_btn,
@@ -1517,6 +1535,54 @@ impl DockApp {
         }
     }
 
+    fn dragged_is_pinned(&self) -> Option<bool> {
+        let (idx, _) = self.active_drag()?;
+        match self.items.get(idx)? {
+            DockItem::App(a) => Some(a.pin_index.is_some()),
+            _ => None,
+        }
+    }
+
+    fn pin_index_under(&self, x: f32, y: f32) -> Option<usize> {
+        let vert = self.config.edge.is_vertical();
+        let cursor_along = if vert { y } else { x };
+        self.slots.iter().zip(&self.items).find_map(|(slot, item)| {
+            let DockItem::App(a) = item else {
+                return None;
+            };
+            let c = if vert {
+                slot.rect.center_y()
+            } else {
+                slot.rect.center_x()
+            };
+            let half = (if vert { slot.rect.h } else { slot.rect.w }) * 0.5;
+            a.pin_index.filter(|_| (cursor_along - c).abs() < half)
+        })
+    }
+
+    fn drag_to_pin_under(&mut self, x: f32, y: f32) {
+        let Some(target) = self.pin_index_under(x, y) else {
+            return;
+        };
+        let Some(d) = self.drag.as_mut() else {
+            return;
+        };
+        let Some(app) = self.items.iter().find_map(|i| match i {
+            DockItem::App(a) if a.id == d.app_id => Some(a),
+            _ => None,
+        }) else {
+            return;
+        };
+        if app.pin_index == Some(target) {
+            return;
+        }
+        if let Some(id) = move_app_to_pin(&mut self.config.pinned_apps, app, target) {
+            d.app_id = id;
+            let _ = self.config.save();
+            self.refresh_windows();
+        }
+    }
+
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         if !self.tracking_mouse {
             let mut tme = TRACKMOUSEEVENT {
@@ -1535,7 +1601,6 @@ impl DockApp {
 
         self.pointer_local = Some((x, y));
 
-        // Handle active drag-to-reorder of pinned apps!
         if let Some(ref mut d) = self.drag {
             d.cur_x = x;
             d.cur_y = y;
@@ -1547,36 +1612,8 @@ impl DockApp {
                 }
             }
             if d.active {
-                // Live swap pinned slot when dragged across another pinned item's center.
-                let vert = self.config.edge.is_vertical();
-                let cursor_along = if vert { y } else { x };
-                let mut target_pin = None;
-                for (i, slot) in self.slots.iter().enumerate() {
-                    if let Some(DockItem::App(a)) = self.items.get(i)
-                        && let Some(pidx) = a.pin_index
-                    {
-                        let c = if vert {
-                            slot.rect.center_y()
-                        } else {
-                            slot.rect.center_x()
-                        };
-                        let half = (if vert { slot.rect.h } else { slot.rect.w }) * 0.5;
-                        if (cursor_along - c).abs() < half {
-                            target_pin = Some((i, pidx));
-                            break;
-                        }
-                    }
-                }
-                if let Some((target_slot, target_pidx)) = target_pin
-                    && target_pidx != d.pin_idx
-                {
-                    let from = d.pin_idx;
-                    d.pin_idx = target_pidx;
-                    d.slot_idx = target_slot;
-                    if reorder_pins(&mut self.config.pinned_apps, from, target_pidx) {
-                        let _ = self.config.save();
-                        self.refresh_windows();
-                    }
+                if self.dragged_is_pinned() == Some(true) {
+                    self.drag_to_pin_under(x, y);
                 }
                 self.relayout_and_render(false);
                 return;
@@ -1620,11 +1657,10 @@ impl DockApp {
         }
         if let Some(HitTarget::Item(idx)) = self.hit_test_local(x, y)
             && let Some(DockItem::App(a)) = self.items.get(idx)
-            && let Some(pin_idx) = a.pin_index
+            && (a.pin_index.is_some() || a.launch.is_some())
         {
             self.drag = Some(DragState {
-                slot_idx: idx,
-                pin_idx,
+                app_id: a.id.clone(),
                 start_x: x,
                 start_y: y,
                 cur_x: x,
@@ -1640,6 +1676,9 @@ impl DockApp {
     }
 
     fn on_left_up(&mut self, x: f32, y: f32) -> Option<PendingMenu> {
+        if self.dragged_is_pinned() == Some(false) && self.is_over_app_strip(x, y) {
+            self.drag_to_pin_under(x, y);
+        }
         if let Some(d) = self.drag.take() {
             // SAFETY: `ReleaseCapture` takes no arguments and affects only the mouse capture of
             // this thread.
@@ -1677,12 +1716,7 @@ impl DockApp {
                 if let Some(ref mut p) = self.preview {
                     p.hide();
                 }
-                let overflow: Vec<_> = self
-                    .tray_icons
-                    .iter()
-                    .skip(MAX_VISIBLE_TRAY_ICONS)
-                    .cloned()
-                    .collect();
+                let overflow = self.tray_overflow.clone();
                 let anchor_local = self.tray_overflow_btn.unwrap_or(self.surface.middle_pill);
                 let anchor_screen = anchor_local
                     .to_screen_rect(self.surface.window_rect.left, self.surface.window_rect.top);
@@ -1803,12 +1837,7 @@ impl DockApp {
             Some(HitTarget::Item(idx)) => {
                 let Some(DockItem::App(app)) = self.items.get(idx).cloned() else {
                     self.menu_open = true;
-                    return Some(PendingMenu::Dock {
-                        hwnd: self.hwnd,
-                        config: self.config.clone(),
-                        screen_x,
-                        screen_y,
-                    });
+                    return Some(self.pending_dock_menu(screen_x, screen_y));
                 };
                 let can_earlier = app.pin_index.is_some_and(|i| i > 0);
                 let can_later = app
@@ -1827,13 +1856,28 @@ impl DockApp {
             }
             _ => {
                 self.menu_open = true;
-                Some(PendingMenu::Dock {
-                    hwnd: self.hwnd,
-                    config: self.config.clone(),
-                    screen_x,
-                    screen_y,
-                })
+                Some(self.pending_dock_menu(screen_x, screen_y))
             }
+        }
+    }
+
+    fn pending_dock_menu(&self, screen_x: i32, screen_y: i32) -> PendingMenu {
+        let item = |t: &TrayIconEntry, shown: bool| {
+            let tip = t.tip.lines().next().map(str::trim).unwrap_or_default();
+            TrayMenuItem {
+                id: t.id.clone(),
+                label: if tip.is_empty() { &t.id } else { tip }.to_string(),
+                shown,
+            }
+        };
+        let shown = self.tray_icons.iter().map(|t| item(t, true));
+        let overflow = self.tray_overflow.iter().map(|t| item(t, false));
+        PendingMenu::Dock {
+            hwnd: self.hwnd,
+            config: self.config.clone(),
+            tray: shown.chain(overflow).filter(|i| !i.id.is_empty()).collect(),
+            screen_x,
+            screen_y,
         }
     }
 
@@ -1942,6 +1986,13 @@ impl DockApp {
                 self.config.show_tray_and_clock = !self.config.show_tray_and_clock;
                 changed = true;
             }
+            Some(DockMenuAction::SetTrayIcon { id, shown }) => {
+                let icons = self.tray_host.snapshot();
+                let present: Vec<&str> = icons.iter().map(|t| t.id.as_str()).collect();
+                self.config.choose_tray_icon(&present, &id, shown);
+                self.refresh_tray();
+                changed = true;
+            }
             Some(DockMenuAction::OpenTaskManager) => open_task_manager(),
             Some(DockMenuAction::OpenSettings) => {
                 return Some(PendingMenu::Settings {
@@ -2013,7 +2064,10 @@ impl DockApp {
         }
     }
 
-    fn on_settings_changed(&mut self, updated: DockConfig) {
+    fn on_settings_changed(&mut self, mut updated: DockConfig) {
+        updated.pinned_apps = std::mem::take(&mut self.config.pinned_apps);
+        updated.pins_imported = self.config.pins_imported;
+        updated.tray_icons = std::mem::take(&mut self.config.tray_icons);
         self.config = updated;
         let _ = self.config.save();
         if !self.config.auto_hide {
@@ -2174,6 +2228,7 @@ enum PendingMenu {
     Dock {
         hwnd: HWND,
         config: DockConfig,
+        tray: Vec<TrayMenuItem>,
         screen_x: i32,
         screen_y: i32,
     },
@@ -2208,10 +2263,11 @@ fn run_pending_menu(pending: PendingMenu) {
         PendingMenu::Dock {
             hwnd,
             config,
+            tray,
             screen_x,
             screen_y,
         } => {
-            let action = show_dock_menu(hwnd, &config, screen_x, screen_y);
+            let action = show_dock_menu(hwnd, &config, &tray, screen_x, screen_y);
             let next = APP_CELL.with(|cell| {
                 cell.try_borrow_mut()
                     .ok()
@@ -2377,7 +2433,7 @@ fn on_app_message(msg: u32, wparam: WPARAM) -> Option<LRESULT> {
         }
         WM_TRAY_UPDATED => {
             with_app(|app| {
-                app.tray_icons = app.tray_host.snapshot();
+                app.refresh_tray();
                 app.relayout_and_render(false);
             });
         }

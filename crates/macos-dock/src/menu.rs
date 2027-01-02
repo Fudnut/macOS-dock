@@ -36,6 +36,7 @@ pub enum DockMenuAction {
     ToggleHideTaskbar,
     ToggleHideFullscreen,
     ToggleTrayAndClock,
+    SetTrayIcon { id: String, shown: bool },
     OpenTaskManager,
     OpenSettings,
     QuitAndRestore,
@@ -210,10 +211,34 @@ fn jump_labels_are_literal_and_bounded() {
     assert_eq!(menu_label(&"界".repeat(57)), "界".repeat(56) + "…");
 }
 
+pub struct TrayMenuItem {
+    pub id: String,
+    pub label: String,
+    pub shown: bool,
+}
+
+const FIRST_TRAY_ITEM: usize = 200;
+
+fn append_tray_submenu(popup: &PopupMenu, tray: &[TrayMenuItem]) -> Option<()> {
+    if tray.is_empty() {
+        return Some(());
+    }
+    let submenu = popup.add_submenu("Tray Icons")?;
+    for (i, item) in tray.iter().enumerate() {
+        let mut f = MF_STRING;
+        if item.shown {
+            f |= MF_CHECKED;
+        }
+        append_str(submenu, f, FIRST_TRAY_ITEM + i, &menu_label(&item.label));
+    }
+    Some(())
+}
+
 /// Shows the right-click Dock menu (Screen Edge Top/Bottom/Left/Right, Style, Settings, Quit).
 pub fn show_dock_menu(
     hwnd: HWND,
     cfg: &DockConfig,
+    tray: &[TrayMenuItem],
     screen_x: i32,
     screen_y: i32,
 ) -> Option<DockMenuAction> {
@@ -285,6 +310,7 @@ pub fn show_dock_menu(
         44,
         "Show System Tray && Clock",
     );
+    append_tray_submenu(&popup, tray)?;
     append_sep(menu);
     append_str(menu, MF_STRING, 50, "Task Manager");
     append_str(menu, MF_STRING, 51, "Dock Settings...");
@@ -309,6 +335,12 @@ pub fn show_dock_menu(
         50 => Some(DockMenuAction::OpenTaskManager),
         51 => Some(DockMenuAction::OpenSettings),
         99 => Some(DockMenuAction::QuitAndRestore),
-        _ => None,
+        cmd => {
+            let item = tray.get((cmd as usize).checked_sub(FIRST_TRAY_ITEM)?)?;
+            Some(DockMenuAction::SetTrayIcon {
+                id: item.id.clone(),
+                shown: !item.shown,
+            })
+        }
     }
 }

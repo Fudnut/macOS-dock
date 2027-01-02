@@ -292,7 +292,7 @@ fn islands_canon_rects(
         0
     };
     let right_w = if p.right_len > 0.0 {
-        px(p.right_len, s).min(max_span / 3)
+        px(p.right_len, s).min(max_span / 2)
     } else {
         0
     };

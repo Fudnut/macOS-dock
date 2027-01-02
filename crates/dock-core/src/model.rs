@@ -330,6 +330,16 @@ pub fn reorder_pins(pins: &mut Vec<PinnedEntry>, from: usize, to: usize) -> bool
     true
 }
 
+pub fn move_app_to_pin(pins: &mut Vec<PinnedEntry>, app: &DockApp, to: usize) -> Option<String> {
+    if let Some(from) = app.pin_index {
+        return reorder_pins(pins, from, to).then(|| app.id.clone());
+    }
+    let entry = app_to_pinned_entry(app)?;
+    let id = entry.id.clone();
+    pins.insert(to, entry);
+    Some(id)
+}
+
 /// Converts a running unpinned `DockApp` into a `PinnedEntry` so the user can pin it to the dock.
 pub fn app_to_pinned_entry(app: &DockApp) -> Option<PinnedEntry> {
     let kind = match app.launch.as_ref()? {
@@ -487,5 +497,26 @@ mod tests {
         assert!(reorder_pins(&mut pins, 0, 2));
         let names: Vec<_> = pins.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, vec!["B", "C", "A"]);
+    }
+
+    #[test]
+    fn move_app_to_pin_pins_an_unpinned_app_then_moves_it() {
+        let mut pins = vec![pin("A", "a.exe"), pin("B", "b.exe")];
+        let window = RunningWindow {
+            hwnd: 1,
+            title: "C".into(),
+            exe: Some("c.exe".into()),
+            aumid: None,
+            minimized: false,
+        };
+        let mut app = unpinned_app(&window, "exe:c.exe".into(), false);
+        let id = move_app_to_pin(&mut pins, &app, 1).unwrap();
+        assert_eq!(pins[1].id, id);
+
+        app.id = id.clone();
+        app.pin_index = Some(1);
+        assert_eq!(move_app_to_pin(&mut pins, &app, 0), Some(id.clone()));
+        assert_eq!(pins[0].id, id);
+        assert_eq!(pins.len(), 3);
     }
 }
