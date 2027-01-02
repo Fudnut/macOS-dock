@@ -188,6 +188,9 @@ fn spawn_recycle_bin_poller(
                 full_flag.store(now_full, Ordering::Relaxed);
                 if now_full != last {
                     last = now_full;
+                    // SAFETY: `notify_hwnd` is the handle value of the dock window. The message
+                    // goes to the thread that owns it and has zero parameters, so no pointer
+                    // crosses threads. If the window is gone, the post fails.
                     unsafe {
                         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                             Some(HWND(notify_hwnd as *mut std::ffi::c_void)),
@@ -244,6 +247,8 @@ impl DockApp {
         app.apply_shell_integrations();
         app.relayout_and_render(true);
 
+        // SAFETY: `app.hwnd` is the live dock window of this thread. No timer has a callback, so
+        // Windows only sends `WM_TIMER` messages to it.
         unsafe {
             let _ = SetTimer(Some(app.hwnd), TIMER_ANIM, 16, None);
             let _ = SetTimer(Some(app.hwnd), TIMER_REFRESH, 250, None);
@@ -269,6 +274,8 @@ impl DockApp {
 
         // Main Win32 message loop.
         let mut msg = MSG::default();
+        // SAFETY: `msg` is a live local that `GetMessageW` fills before each dispatch. That call
+        // fails only for a bad window or pointer, and neither is passed here.
         unsafe {
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 let _ = TranslateMessage(&msg);
@@ -290,6 +297,8 @@ impl DockApp {
         let status = read_system_status(config.clock_24h);
 
         let hwnd = create_dock_window()?;
+        // SAFETY: The message name is a static NUL-terminated string, and the call returns a
+        // number.
         let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
         let renderer = DockRenderer::new(
@@ -590,6 +599,9 @@ impl DockApp {
             return;
         }
 
+        // SAFETY: This function creates each region. `next` is deleted once, after `CombineRgn`
+        // copied it. `combined` belongs to Windows after `SetWindowRgn` succeeds, and is deleted
+        // here only if that call fails.
         unsafe {
             let first = rects[0];
             let combined = CreateRectRgn(first.left, first.top, first.right, first.bottom);
@@ -675,6 +687,8 @@ impl DockApp {
 
     fn hide_window(&mut self) {
         if self.window_shown {
+            // SAFETY: `self.hwnd` is the dock window of this thread and is passed by value. Hiding
+            // it involves no pointer.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -776,6 +790,8 @@ impl DockApp {
 
         if moved {
             let wr = self.surface.window_rect;
+            // SAFETY: `self.hwnd` is the dock window of this thread. The position is passed as
+            // numbers, and `HWND_TOPMOST` is a constant.
             unsafe {
                 let _ = SetWindowPos(
                     self.hwnd,
@@ -1148,6 +1164,8 @@ impl DockApp {
 
     fn show_window(&mut self) {
         if !self.window_shown {
+            // SAFETY: `self.hwnd` is the dock window of this thread. `SWP_NOMOVE` and `SWP_NOSIZE`
+            // make Windows ignore the zero position and size.
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 let _ = SetWindowPos(
@@ -1507,6 +1525,8 @@ impl DockApp {
                 hwndTrack: self.hwnd,
                 dwHoverTime: 0,
             };
+            // SAFETY: `tme` is a live local with its true `cbSize`, and `self.hwnd` is the dock
+            // window that is processing this mouse message.
             unsafe {
                 let _ = TrackMouseEvent(&mut tme);
             }
@@ -1611,6 +1631,8 @@ impl DockApp {
                 cur_y: y,
                 active: false,
             });
+            // SAFETY: `self.hwnd` is the dock window that is processing this click, so it belongs
+            // to this thread, as `SetCapture` requires.
             unsafe {
                 SetCapture(self.hwnd);
             }
@@ -1619,6 +1641,8 @@ impl DockApp {
 
     fn on_left_up(&mut self, x: f32, y: f32) -> Option<PendingMenu> {
         if let Some(d) = self.drag.take() {
+            // SAFETY: `ReleaseCapture` takes no arguments and affects only the mouse capture of
+            // this thread.
             unsafe {
                 let _ = ReleaseCapture();
             }
@@ -1926,6 +1950,8 @@ impl DockApp {
                     light_theme: self.status.light_theme,
                 });
             }
+            // SAFETY: The call takes only an exit code, and this thread runs the message loop that
+            // gets `WM_QUIT`.
             Some(DockMenuAction::QuitAndRestore) => unsafe {
                 PostQuitMessage(0);
             },
@@ -1942,6 +1968,9 @@ impl DockApp {
     }
 
     fn on_drop_files(&mut self, hdrop: HDROP) {
+        // SAFETY: The only caller is the `WM_DROPFILES` handler, and the `HDROP` of that message
+        // stays valid until the one `DragFinish` below. `buf` is passed as a slice with its length,
+        // which includes the final NUL.
         unsafe {
             let count = DragQueryFileW(hdrop, u32::MAX, None);
             let mut added = false;
@@ -2050,6 +2079,8 @@ fn load_config(
         let message = dock_win::to_wide(&format!(
             "{reason}\n\nYour settings were left unchanged. Repair or rename the file and restart the dock."
         ));
+        // SAFETY: `message` is NUL-terminated and outlives the modal call, which returns only after
+        // the box closes. The title is a static string.
         unsafe {
             MessageBoxW(None, windows::core::PCWSTR(message.as_ptr()), w!("macOS-dock"), MB_ICONWARNING);
         }
@@ -2201,6 +2232,9 @@ fn run_pending_menu(pending: PendingMenu) {
 }
 
 fn create_dock_window() -> Result<HWND> {
+    // SAFETY: The class name is static, and `dock_wndproc` has the `WNDPROC` signature and lives as
+    // long as the process. `cls` is a live local for the registration, and `hwnd` is the new window
+    // of this thread.
     unsafe {
         let hinst = GetModuleHandleW(None)?;
         let cls = WNDCLASSW {
@@ -2253,6 +2287,8 @@ fn client_point(hwnd: HWND, lparam: LPARAM) -> POINT {
         x: (lparam.0 & 0xFFFF) as i16 as i32,
         y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
     };
+    // SAFETY: `pt` is a live local that receives the result, and `hwnd` is the window that is
+    // processing this message.
     unsafe {
         let _ = ScreenToClient(hwnd, &mut pt);
     }
@@ -2364,6 +2400,8 @@ fn on_app_message(msg: u32, wparam: WPARAM) -> Option<LRESULT> {
         WM_SETTINGS_REIMPORT_PINS => {
             with_app(DockApp::on_reimport_pins);
         }
+        // SAFETY: The call takes only an exit code, and the message loop that gets `WM_QUIT` runs
+        // on the thread of this window procedure.
         WM_SETTINGS_QUIT => unsafe {
             PostQuitMessage(0);
         },
@@ -2408,17 +2446,23 @@ unsafe extern "system" fn dock_wndproc(
             LRESULT(0)
         }
         WM_CLOSE => {
+            // SAFETY: `hwnd` is the dock window that is processing `WM_CLOSE`, so this is the
+            // thread that created it.
             unsafe {
                 let _ = DestroyWindow(hwnd);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
+            // SAFETY: The call takes only an exit code. This thread created the window that is
+            // being destroyed, and it runs the message loop that gets `WM_QUIT`.
             unsafe {
                 PostQuitMessage(0);
             }
             LRESULT(0)
         }
+        // SAFETY: These are the unchanged arguments that Windows passed to this window procedure
+        // for the current message.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

@@ -41,6 +41,7 @@ panic = "warn"
 allow_attributes_without_reason = "warn"
 ignore_without_reason = "warn"
 too_many_lines = "warn"
+undocumented_unsafe_blocks = "warn"
 
 [profile.dev]
 debug = "line-tables-only"
