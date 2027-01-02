@@ -2,6 +2,15 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.13] - 2027-01-02
+
+### Added
+- Drag a dock app to change its order. The new order is saved. To pin an app that is open but not pinned, drop it between the pinned apps.
+- Right-click the dock and open **Tray Icons** to choose which tray icons show in the dock. The others go under the arrow.
+
+### Fixed
+- The close button (×) on a window preview now also closes windows that run as administrator, such as Task Manager.
+
 ## [0.1.12] - 2027-01-02
 
 ### Fixed
