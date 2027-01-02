@@ -13,9 +13,9 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, BringWindowToTop, GWL_EXSTYLE, GetForegroundWindow,
     GetLastActivePopup, GetWindowLongPtrW, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
-    IsIconic, IsWindowVisible, PostMessageW, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos, ShowWindow,
-    SwitchToThisWindow, WM_CLOSE, WS_EX_TOPMOST,
+    IsIconic, IsWindowVisible, PostMessageW, SC_CLOSE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetForegroundWindow, SetWindowPos,
+    ShowWindow, SwitchToThisWindow, WM_CLOSE, WM_SYSCOMMAND, WS_EX_TOPMOST,
 };
 use windows::core::{PCWSTR, w};
 use windows_core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, interface};
@@ -199,16 +199,22 @@ pub fn minimize_window(hwnd_val: isize) {
     }
 }
 
-/// Requests graceful close (`WM_CLOSE`) of a running top-level window.
 pub fn close_window(hwnd_val: isize) {
     if hwnd_val == 0 {
         return;
     }
     let hwnd = HWND(hwnd_val as *mut c_void);
-    // SAFETY: `WM_CLOSE` is posted with zero parameters, so no pointer goes to the other process.
+    // SAFETY: Both messages are posted with numbers only, so no pointer goes to the other process.
     // Windows checks `hwnd`.
     unsafe {
-        let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(SC_CLOSE as usize),
+                LPARAM(0),
+            );
+        }
     }
 }
 
