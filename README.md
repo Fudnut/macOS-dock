@@ -42,10 +42,10 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
 
 Download the latest release from [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) or [build it locally](#building-from-source).
 
-- **Windows Installer (`macOS-dock-0.1.15-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
-- **Portable ZIP (`macOS-dock-0.1.15-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
+- **Windows Installer (`macOS-dock-0.1.16-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
+- **Portable ZIP (`macOS-dock-0.1.16-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
 
-> **The v0.1.15 packages are unsigned.** Compare the MSI or ZIP's SHA-256 hash with `SHA256SUMS.txt` from this release. A matching hash confirms file integrity against that list but cannot verify the publisher. If you need publisher verification, leave Windows protection enabled and build from reviewed source.
+> **The v0.1.16 packages are unsigned.** Compare the MSI or ZIP's SHA-256 hash with `SHA256SUMS.txt` from this release. A matching hash confirms file integrity against that list but cannot verify the publisher. If you need publisher verification, leave Windows protection enabled and build from reviewed source.
 
 If the dock cannot read or validate an existing `config.toml`, it leaves the file unchanged and exits with a warning. Correct the file or move it aside to start with defaults.
 
@@ -53,6 +53,7 @@ If the dock cannot read or validate an existing `config.toml`, it leaves the fil
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
+- **v0.1.16** — The Search button opens the full Search panel again, and the Windows taskbar comes back when the dock closes while Search is open.
 - **v0.1.15** — The dock now reserves its screen space reliably on all four edges, other apps can reserve space beside it, and many smaller fixes for tray icons, auto-hide and menus.
 - **v0.1.14** — The dock now starts on PCs that do not have the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`).
 - **v0.1.13** — Drag dock apps to change their order, choose which tray icons show in the dock, and close Task Manager from its preview.
@@ -82,10 +83,10 @@ cargo build --release --workspace
 .\target\release\macos-dock.exe
 
 # Build signed release packages in dist\
-.\packaging\build-release.ps1 -Version 0.1.15 -CertificateThumbprint $env:DOCK_SIGNING_THUMBPRINT
+.\packaging\build-release.ps1 -Version 0.1.16 -CertificateThumbprint $env:DOCK_SIGNING_THUMBPRINT
 
 # For local testing only, build unsigned packages in dist\unsigned\
-.\packaging\build-release.ps1 -Version 0.1.15 -AllowUnsigned
+.\packaging\build-release.ps1 -Version 0.1.16 -AllowUnsigned
 ```
 
 Packaging requires WiX v5 and `WixToolset.UI.wixext`. For releases, set `DOCK_SIGNING_THUMBPRINT` to the thumbprint of a code-signing certificate with a private key in `Cert:\CurrentUser\My`. The script uses Windows SDK SignTool to sign, timestamp and verify both executables, the portable setup script and the MSI before publishing them to the output folder.
