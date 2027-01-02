@@ -3,13 +3,12 @@
 //! private and fall back to the ordinary dock menu when unavailable.
 //! ABI references: Open-Shell JumpLists.cpp and System Informer appresolverp.h.
 
-use crate::{from_wide_slice, to_wide};
+use crate::{from_wide_slice, registry_dword, to_wide};
 use dock_core::model::{DockApp, LaunchTarget};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 use windows::Win32::Foundation::{HWND, PROPERTYKEY};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree};
-use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::Shell::Common::IObjectArray;
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{
@@ -249,22 +248,10 @@ fn append(entries: &mut Vec<Entry>, group: &str, fetch: impl FnOnce(*mut *mut c_
 }
 
 fn show_recent() -> bool {
-    let mut enabled = 1u32;
-    let mut size = 4;
-    // SAFETY: `enabled` is 4 bytes and `size` says 4, so Windows cannot write past it.
-    // `RRF_RT_REG_DWORD` refuses other value types, and both strings are static.
-    unsafe {
-        let _ = RegGetValueW(
-            HKEY_CURRENT_USER,
-            w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
-            w!("Start_TrackDocs"),
-            RRF_RT_REG_DWORD,
-            None,
-            Some((&raw mut enabled).cast()),
-            Some(&mut size),
-        );
-    }
-    enabled != 0
+    registry_dword(
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced"),
+        w!("Start_TrackDocs"),
+    ) != Some(0)
 }
 
 pub fn entries(app: &DockApp) -> Vec<Entry> {

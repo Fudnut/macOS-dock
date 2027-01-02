@@ -2,8 +2,7 @@
 
 use std::ffi::c_void;
 use std::path::Path;
-use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use dock_core::model::{LaunchTarget, Place};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -20,126 +19,84 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 use windows_core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, interface};
 
-use crate::icons::dirs_downloads;
 use crate::to_wide;
+
+fn shell_open(file: &str, params: &str, dir: &str) -> bool {
+    let [file_w, params, dir] = [file, params, dir].map(to_wide);
+    let optional = |text: &[u16]| {
+        if text.len() > 1 {
+            PCWSTR(text.as_ptr())
+        } else {
+            PCWSTR::null()
+        }
+    };
+    // SAFETY: `file_w`, `params` and `dir` are NUL-terminated buffers that live until the function
+    // returns, after the synchronous call. The parameters and the directory can be null.
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(file_w.as_ptr()),
+            optional(&params),
+            optional(&dir),
+            SW_SHOWNORMAL,
+        )
+    };
+    let code = result.0 as isize;
+    if code <= 32 {
+        log::warn!("Could not open {file} (ShellExecute code {code})");
+    }
+    code > 32
+}
+
+fn open_in_explorer(arg: &str) {
+    if let Some(explorer) = crate::explorer_path() {
+        shell_open(&explorer.to_string_lossy(), arg, "");
+    }
+}
 
 /// Launches a `.lnk`, `.exe`, or Packaged Store AUMID.
 pub fn launch(target: &LaunchTarget) {
     match target {
         LaunchTarget::Link(path) => {
-            let file = to_wide(&path.to_string_lossy());
-            // SAFETY: `file` is a NUL-terminated buffer that lives until the end of this match arm,
-            // after the call. The null parameters and directory are optional.
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(file.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
+            shell_open(&path.to_string_lossy(), "", "");
         }
         LaunchTarget::Exe { path, args } => {
-            let file = to_wide(&path.to_string_lossy());
-            let dir = path
-                .parent()
-                .map(|p| to_wide(&p.to_string_lossy()))
-                .unwrap_or_else(|| vec![0]);
-            let params = if args.is_empty() {
-                None
-            } else {
-                Some(to_wide(args))
-            };
-            // SAFETY: `file`, `params` and `dir` are NUL-terminated buffers that live until the end
-            // of this match arm. `params.as_ref()` borrows the string, so its pointer does not
-            // dangle.
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(file.as_ptr()),
-                    params
-                        .as_ref()
-                        .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-                    if dir.len() > 1 {
-                        PCWSTR(dir.as_ptr())
-                    } else {
-                        PCWSTR::null()
-                    },
-                    SW_SHOWNORMAL,
-                );
-            }
+            let dir = path.parent().unwrap_or(Path::new("")).to_string_lossy();
+            shell_open(&path.to_string_lossy(), args, &dir);
         }
-        LaunchTarget::Packaged(aumid) => {
-            let arg = format!("shell:AppsFolder\\{aumid}");
-            let Some(path) = crate::explorer_path() else {
-                return;
-            };
-            let file = to_wide(&path.to_string_lossy());
-            let params = to_wide(&arg);
-            // SAFETY: `file` (Explorer) and `params` (the `shell:AppsFolder` argument) are
-            // NUL-terminated buffers that live until the end of this match arm.
-            unsafe {
-                ShellExecuteW(
-                    None,
-                    w!("open"),
-                    PCWSTR(file.as_ptr()),
-                    PCWSTR(params.as_ptr()),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                );
-            }
-        }
+        LaunchTarget::Packaged(aumid) => open_in_explorer(&format!("shell:AppsFolder\\{aumid}")),
     }
 }
 
 /// Focuses and raises a running top-level window above any overlapping windows,
 /// working reliably from a `WS_EX_NOACTIVATE` dock across both normal and elevated apps.
 pub fn focus_window(hwnd_val: isize) {
-    if hwnd_val == 0 {
-        return;
-    }
     let root = HWND(hwnd_val as *mut c_void);
     // SAFETY: Every window handle is passed by value and checked by Windows, so a window that
     // closes in between only makes a call fail. `target_pid` is the only out pointer and is a live
     // local. Each thread input attachment that succeeded is detached.
     unsafe {
-        let target = {
-            let pop = GetLastActivePopup(root);
-            if !pop.0.is_null() && IsWindowVisible(pop).as_bool() {
-                pop
-            } else {
-                root
-            }
+        let popup = GetLastActivePopup(root);
+        let target = if IsWindowVisible(popup).as_bool() {
+            popup
+        } else {
+            root
         };
 
-        let was_iconic = IsIconic(root).as_bool();
-        let fg = GetForegroundWindow();
         let cur_tid = GetCurrentThreadId();
         let mut target_pid = 0u32;
         let target_tid = GetWindowThreadProcessId(target, Some(&mut target_pid));
-        let fg_tid = if !fg.0.is_null() {
-            GetWindowThreadProcessId(fg, None)
-        } else {
-            0
-        };
+        let fg_tid = GetWindowThreadProcessId(GetForegroundWindow(), None);
 
         // Temporarily share input queue with the current foreground thread (and target thread)
         // so Windows allows our non-activating dock to transfer focus above overlapping windows.
-        let attached_fg =
-            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
-        let attached_target = target_tid != 0
-            && target_tid != cur_tid
-            && target_tid != fg_tid
-            && AttachThreadInput(cur_tid, target_tid, true).as_bool();
+        let attach = |tid| tid != cur_tid && AttachThreadInput(cur_tid, tid, true).as_bool();
+        let attached_fg = attach(fg_tid);
+        let attached_target = target_tid != fg_tid && attach(target_tid);
+        let _ = AllowSetForegroundWindow(target_pid);
 
-        if target_pid != 0 {
-            let _ = AllowSetForegroundWindow(target_pid);
-        }
-
-        if was_iconic {
+        if IsIconic(root).as_bool() {
             let _ = ShowWindow(root, SW_RESTORE);
         } else {
             let _ = ShowWindow(target, SW_SHOW);
@@ -160,26 +117,10 @@ pub fn focus_window(hwnd_val: isize) {
             SwitchToThisWindow(target, true);
         }
         if !IsIconic(root).as_bool() && GetForegroundWindow() != target {
-            let ex = GetWindowLongPtrW(target, GWL_EXSTYLE) as u32;
-            if ex & WS_EX_TOPMOST.0 == 0 {
-                let _ = SetWindowPos(
-                    target,
-                    Some(HWND_TOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
-                let _ = SetWindowPos(
-                    target,
-                    Some(HWND_NOTOPMOST),
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
-                );
+            if GetWindowLongPtrW(target, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+                let _ = SetWindowPos(target, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                let _ = SetWindowPos(target, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
             }
             let _ = SetForegroundWindow(target);
         }
@@ -188,114 +129,40 @@ pub fn focus_window(hwnd_val: isize) {
 
 /// Minimizes a running top-level window.
 pub fn minimize_window(hwnd_val: isize) {
-    if hwnd_val == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_val as *mut c_void);
-    // SAFETY: `hwnd` is not null and is passed by value. If the window closed, `ShowWindow` fails
-    // without a memory access here.
-    unsafe {
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
-    }
+    // SAFETY: The handle is passed by value. If the window closed, `ShowWindow` fails without a
+    // memory access here.
+    let _ = unsafe { ShowWindow(HWND(hwnd_val as *mut c_void), SW_MINIMIZE) };
 }
 
 pub fn close_window(hwnd_val: isize) {
-    if hwnd_val == 0 {
-        return;
-    }
-    let hwnd = HWND(hwnd_val as *mut c_void);
+    let hwnd = Some(HWND(hwnd_val as *mut c_void));
     // SAFETY: Both messages are posted with numbers only, so no pointer goes to the other process.
     // Windows checks `hwnd`.
     unsafe {
-        if PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
-            let _ = PostMessageW(
-                Some(hwnd),
-                WM_SYSCOMMAND,
-                WPARAM(SC_CLOSE as usize),
-                LPARAM(0),
-            );
+        if PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0)).is_err() {
+            let _ = PostMessageW(hwnd, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0));
         }
     }
 }
 
 /// Opens Downloads or Recycle Bin in File Explorer.
 pub fn open_place(place: Place) {
-    let target = match place {
-        Place::Downloads => dirs_downloads()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "shell:Downloads".into()),
-        Place::RecycleBin => "shell:RecycleBinFolder".into(),
-    };
-    let Some(path) = crate::explorer_path() else {
-        return;
-    };
-    let exe = to_wide(&path.to_string_lossy());
-    let arg = to_wide(&target);
-    // SAFETY: `exe` and `arg` are NUL-terminated buffers that live until the function returns,
-    // after the synchronous `ShellExecuteW` call.
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(exe.as_ptr()),
-            PCWSTR(arg.as_ptr()),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-    }
+    open_in_explorer(match place {
+        Place::Downloads => "shell:Downloads",
+        Place::RecycleBin => "shell:RecycleBinFolder",
+    });
 }
 
 /// Opens File Explorer highlighting the executable/shortcut path on disk.
 pub fn open_file_location(path: &Path) {
-    let Some(explorer) = crate::explorer_path() else {
-        return;
-    };
-    let _ = Command::new(explorer)
-        .arg(format!("/select,{}", path.display()))
-        .spawn();
+    open_in_explorer(&format!("/select,\"{}\"", path.display()));
 }
 
 /// Opens Task Manager.
 pub fn open_task_manager() {
-    let Some(path) = crate::system_file("taskmgr.exe") else {
-        return;
-    };
-    let exe = to_wide(&path.to_string_lossy());
-    // SAFETY: `exe` is the NUL-terminated path of `taskmgr.exe` and lives until the function
-    // returns. The other string arguments are static or null.
-    unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            PCWSTR(exe.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
+    if let Some(path) = crate::system_file("taskmgr.exe") {
+        shell_open(&path.to_string_lossy(), "", "");
     }
-}
-
-// The dock does not take focus. Keyboard shortcuts would go to whichever
-// window owns input, including a full-screen Remote Desktop client.
-// Ask the shell in this session instead. Never fall back to simulated keys.
-fn open_shell_panel(uri: PCWSTR) -> bool {
-    // SAFETY: The three callers in this module pass `uri` from `w!`, so it is a static
-    // NUL-terminated string. The other strings are static or null.
-    let result = unsafe {
-        ShellExecuteW(
-            None,
-            w!("open"),
-            uri,
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        )
-    };
-    let code = result.0 as isize;
-    if code <= 32 {
-        log::warn!("Could not open local shell panel (ShellExecute code {code})");
-    }
-    code > 32
 }
 
 // Windows 11's Start button service. Only the first method is needed.
@@ -320,6 +187,9 @@ fn show_start() -> windows_core::Result<()> {
     }
 }
 
+// The dock does not take focus. Keyboard shortcuts would go to whichever
+// window owns input, including a full-screen Remote Desktop client.
+// Ask the shell in this session instead. Never fall back to simulated keys.
 pub fn trigger_start_menu() {
     if let Err(error) = show_start() {
         log::warn!("Could not open local Start menu: {}", error.code());
@@ -327,7 +197,7 @@ pub fn trigger_start_menu() {
 }
 
 pub fn trigger_search() {
-    open_shell_panel(w!("ms-search:"));
+    shell_open("ms-search:", "", "");
 }
 
 pub fn trigger_quick_settings() {
@@ -335,15 +205,14 @@ pub fn trigger_quick_settings() {
     // compare.
     let previous = unsafe { GetForegroundWindow() }.0 as isize;
     // The trailing slash selects Quick Settings.
-    if !open_shell_panel(w!("ms-actioncenter:controlcenter/")) {
+    if !shell_open("ms-actioncenter:controlcenter/", "", "") {
         return;
     }
 
     // ShellHost can show the panel asynchronously while RDP keeps focus.
     // Wait off the UI thread and stop if the user switches windows.
     std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
+        for _ in 0..40 {
             let panel = crate::windows_enum::quick_settings_window();
             // SAFETY: `GetForegroundWindow` takes no arguments and can be called from this worker
             // thread.
@@ -364,5 +233,5 @@ pub fn trigger_quick_settings() {
 }
 
 pub fn trigger_notifications_calendar() {
-    open_shell_panel(w!("ms-actioncenter:"));
+    shell_open("ms-actioncenter:", "", "");
 }

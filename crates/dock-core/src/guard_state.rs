@@ -6,16 +6,7 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const STATE_FILE_NAME: &str = "shell-state.json";
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HiddenWindowRecord {
-    pub handle: isize,
-    pub class: String,
-    pub pid: u32,
-    /// Process creation timestamp (Win32 FILETIME as u64) to guard against PID reuse.
-    pub process_start_time: u64,
-}
+const STATE_FILE_NAME: &str = "shell-state.json";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShellStateFile {
@@ -27,7 +18,6 @@ pub struct ShellStateFile {
     /// User's original Windows 11 `SearchboxTaskbarMode` DWORD when switched from taskbar search box (`>= 2`) to flyout search box (`1`).
     #[serde(default)]
     pub original_searchbox_mode: Option<u32>,
-    pub hidden_windows: Vec<HiddenWindowRecord>,
 }
 
 impl ShellStateFile {
@@ -82,12 +72,6 @@ mod tests {
             pending_restore: true,
             original_autohide: Some(false),
             original_searchbox_mode: Some(2),
-            hidden_windows: vec![HiddenWindowRecord {
-                handle: 0x1234,
-                class: "Shell_TrayWnd".into(),
-                pid: 999,
-                process_start_time: 133_000_000_000,
-            }],
         };
         state.save_to(&dir).expect("save state");
         assert_eq!(ShellStateFile::load_from(&dir), Some(state));

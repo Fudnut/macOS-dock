@@ -135,7 +135,7 @@ impl Default for DockConfig {
 
 impl DockConfig {
     /// Clamp numeric settings to safe visual ranges.
-    pub fn sanitize(&mut self) {
+    fn sanitize(&mut self) {
         self.icon_size = self.icon_size.clamp(32.0, 72.0);
         self.edge_gap = self.edge_gap.clamp(0.0, 16.0);
         self.corner_radius = self.corner_radius.clamp(8.0, 28.0);
@@ -169,11 +169,11 @@ impl DockConfig {
             .join("macOS-dock")
     }
 
-    pub fn config_path_in(dir: &Path) -> PathBuf {
+    fn config_path_in(dir: &Path) -> PathBuf {
         dir.join("config.toml")
     }
 
-    pub fn load_from(dir: &Path) -> Result<Self, String> {
+    fn load_from(dir: &Path) -> Result<Self, String> {
         let path = Self::config_path_in(dir);
         let raw = match std::fs::read_to_string(&path) {
             Ok(raw) => raw,
@@ -194,7 +194,7 @@ impl DockConfig {
         Self::load_from(&Self::config_dir())
     }
 
-    pub fn save_to(&self, dir: &Path) -> Result<(), String> {
+    fn save_to(&self, dir: &Path) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| format!("create config dir: {e}"))?;
         let mut clean = self.clone();
         clean.sanitize();

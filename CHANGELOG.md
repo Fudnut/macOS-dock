@@ -2,6 +2,24 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- The Islands style on the left or right edge now reserves enough space for its side islands, and auto-hide moves them fully off the screen.
+- The dock now reserves its screen space at every start and after Windows rebuilds the taskbar, and keeps it while a full-screen app is open.
+- Other apps can reserve screen space at a screen edge while the dock runs.
+- Auto-hide no longer keeps the dock open when the pointer is on a second monitor next to the dock edge.
+- A double-click on a tray icon no longer sends an extra click to its app.
+- A tray icon comes back at once when its app restarts after a crash.
+- A tray icon is now less likely to be missing when its app starts at the same time as the dock.
+- Older icons without transparency data now show their correct shape.
+- App names that contain `&` now show correctly in the app menu.
+- **Open file location** now selects the file when its path contains spaces.
+- The start options `--edge`, `--style` and `--no-hide-taskbar` no longer change the saved settings.
+
+### Changed
+- The code is about a quarter smaller, with one path for the dock menu and the Settings window.
+
 ## [0.1.14] - 2027-01-02
 
 ### Fixed

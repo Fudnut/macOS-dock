@@ -121,6 +121,7 @@ name = "dock-guard"
 version = "0.1.14"
 dependencies = [
  "dock-core",
+ "dock-win",
  "windows",
 ]
 
@@ -268,7 +269,6 @@ dependencies = [
  "env_logger",
  "log",
  "windows",
- "windows-core",
  "windows-numerics",
 ]
 

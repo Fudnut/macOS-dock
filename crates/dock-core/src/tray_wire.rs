@@ -27,7 +27,7 @@ pub enum Nim {
 }
 
 impl Nim {
-    pub fn from_u32(v: u32) -> Option<Self> {
+    fn from_u32(v: u32) -> Option<Self> {
         match v {
             0 => Some(Self::Add),
             1 => Some(Self::Modify),
@@ -40,7 +40,7 @@ impl Nim {
 }
 
 /// `NOTIFYICONDATAW.uFlags` bits.
-pub mod nif {
+mod nif {
     pub const MESSAGE: u32 = 0x01;
     pub const ICON: u32 = 0x02;
     pub const TIP: u32 = 0x04;
@@ -50,7 +50,7 @@ pub mod nif {
 }
 
 /// `NOTIFYICONDATAW.dwState` bits.
-pub mod nis {
+mod nis {
     pub const HIDDEN: u32 = 0x01;
 }
 
@@ -67,7 +67,6 @@ pub struct NotifyIconPacket {
     pub action: Nim,
     pub hwnd: isize,
     pub uid: u32,
-    pub flags: u32,
     pub callback_message: Option<u32>,
     pub hicon: Option<isize>,
     pub tip: Option<String>,
@@ -78,31 +77,23 @@ pub struct NotifyIconPacket {
 
 impl NotifyIconPacket {
     pub fn key(&self) -> TrayKey {
-        if let Some(g) = self.guid
-            && g != [0u8; 16]
-        {
-            TrayKey::Guid(g)
-        } else {
-            TrayKey::HwndUid(self.hwnd, self.uid)
-        }
+        self.guid
+            .map_or(TrayKey::HwndUid(self.hwnd, self.uid), TrayKey::Guid)
     }
 }
 
 fn read_u32(data: &[u8], off: usize) -> Option<u32> {
-    let slice = data.get(off..off + 4)?;
-    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    let bytes = data.get(off..off + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(bytes))
 }
 
 fn read_utf16_z(data: &[u8], off: usize, max_units: usize) -> Option<String> {
     let bytes = data.get(off..off + max_units * 2)?;
-    let mut units = Vec::new();
-    for chunk in bytes.chunks_exact(2) {
-        let u = u16::from_le_bytes([chunk[0], chunk[1]]);
-        if u == 0 {
-            break;
-        }
-        units.push(u);
-    }
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .take_while(|u| *u != 0)
+        .collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -136,50 +127,33 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
     if hwnd == 0 || flags & !0xff != 0 {
         return None;
     }
-    let update = matches!(action, Nim::Add | Nim::Modify);
+    let updates = |flag: u32| matches!(action, Nim::Add | Nim::Modify) && flags & flag != 0;
     if size == 152 && (flags & (nif::STATE | nif::INFO) != 0 || action == Nim::SetVersion) {
         return None;
     }
 
-    let callback_message = if update && flags & nif::MESSAGE != 0 {
-        let message = read_u32(data, BASE + 0x010)?;
+    let callback_message = if updates(nif::MESSAGE) {
         // Only app-defined and registered messages may be dispatched on clicks.
-        if !(0x0400..=0xffff).contains(&message) {
-            return None;
-        }
-        Some(message)
+        Some(read_u32(data, BASE + 0x010).filter(|m| (0x0400..=0xffff).contains(m))?)
     } else {
         None
     };
 
-    let hicon = if update && flags & nif::ICON != 0 {
-        read_u32(data, BASE + 0x014)
-            .map(|h| h as i32 as isize)
-            .filter(|&h| h != 0)
+    let hicon = read_u32(data, BASE + 0x014)
+        .filter(|&h| updates(nif::ICON) && h != 0)
+        .map(|h| h as i32 as isize);
+
+    let tip = if updates(nif::TIP) {
+        let max_units = if size == 152 { 64 } else { 128 };
+        Some(read_utf16_z(data, BASE + 0x018, max_units)?)
     } else {
         None
     };
 
-    let tip = if update && flags & nif::TIP != 0 {
-        Some(read_utf16_z(
-            data,
-            BASE + 0x018,
-            if size == 152 { 64 } else { 128 },
-        )?)
-    } else {
-        None
-    };
-
-    let hidden = if update && flags & nif::STATE != 0 {
-        let state = read_u32(data, BASE + 0x118);
-        let mask = read_u32(data, BASE + 0x11C);
-        match (state, mask) {
-            (Some(s), Some(m)) if m & nis::HIDDEN != 0 => Some(s & nis::HIDDEN != 0),
-            _ => None,
-        }
-    } else {
-        None
-    };
+    let hidden = read_u32(data, BASE + 0x118)
+        .zip(read_u32(data, BASE + 0x11C))
+        .filter(|(_, mask)| updates(nif::STATE) && mask & nis::HIDDEN != 0)
+        .map(|(state, _)| state & nis::HIDDEN != 0);
 
     let version = if action == Nim::SetVersion {
         Some(read_u32(data, BASE + 0x320).filter(|v| matches!(v, 0 | 3 | 4))?)
@@ -201,7 +175,6 @@ pub fn parse_notify_icon(data: &[u8]) -> Option<NotifyIconPacket> {
         action,
         hwnd,
         uid,
-        flags,
         callback_message,
         hicon,
         tip,
@@ -245,44 +218,21 @@ pub fn build_click_callbacks(
     const WM_CONTEXTMENU: u32 = 0x007B;
     const NIN_SELECT: u32 = 0x0400;
 
-    let events: Vec<u32> = match click {
-        TrayClick::LeftClick => {
-            if version >= 3 {
-                vec![WM_LBUTTONDOWN, WM_LBUTTONUP, NIN_SELECT]
-            } else {
-                vec![WM_LBUTTONDOWN, WM_LBUTTONUP]
-            }
-        }
-        TrayClick::DoubleClick => {
-            if version >= 3 {
-                vec![WM_LBUTTONDBLCLK, WM_LBUTTONUP, NIN_SELECT]
-            } else {
-                vec![WM_LBUTTONDBLCLK, WM_LBUTTONUP]
-            }
-        }
-        TrayClick::RightClick => {
-            if version >= 3 {
-                vec![WM_RBUTTONDOWN, WM_RBUTTONUP, WM_CONTEXTMENU]
-            } else {
-                vec![WM_RBUTTONDOWN, WM_RBUTTONUP]
-            }
-        }
-        TrayClick::MiddleClick => vec![WM_MBUTTONDOWN, WM_MBUTTONUP],
+    let (down, up, extra) = match click {
+        TrayClick::LeftClick => (WM_LBUTTONDOWN, WM_LBUTTONUP, Some(NIN_SELECT)),
+        TrayClick::DoubleClick => (WM_LBUTTONDBLCLK, WM_LBUTTONUP, Some(NIN_SELECT)),
+        TrayClick::RightClick => (WM_RBUTTONDOWN, WM_RBUTTONUP, Some(WM_CONTEXTMENU)),
+        TrayClick::MiddleClick => (WM_MBUTTONDOWN, WM_MBUTTONUP, None),
     };
 
-    let make_v4_wparam = || -> usize {
-        let lo = (cursor_x as i16 as u16) as usize;
-        let hi = (cursor_y as i16 as u16) as usize;
-        lo | (hi << 16)
-    };
-
-    events
+    [down, up]
         .into_iter()
+        .chain(extra.filter(|_| version >= 3))
         .map(|ev| {
             if version >= 4 {
                 TrayCallbackMsg {
-                    wparam: make_v4_wparam(),
-                    lparam: ((ev & 0xFFFF) | ((uid & 0xFFFF) << 16)) as i32 as isize,
+                    wparam: cursor_x as u16 as usize | (cursor_y as u16 as usize) << 16,
+                    lparam: (ev | (uid << 16)) as i32 as isize,
                 }
             } else {
                 TrayCallbackMsg {

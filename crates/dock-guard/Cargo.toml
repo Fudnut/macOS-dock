@@ -13,13 +13,10 @@ path = "src/main.rs"
 
 [dependencies]
 dock-core.workspace = true
+dock-win.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_JobObjects",
-    "Win32_System_Registry",
-    "Win32_System_SystemInformation",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
 ] }

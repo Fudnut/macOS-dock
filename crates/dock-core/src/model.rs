@@ -1,6 +1,6 @@
 //! Pure dock roster model: merging pinned apps, running windows, places, click decisions, and drag reordering.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::config::{PinnedEntry, PinnedKind};
 use crate::magnify::SlotKind;
@@ -55,7 +55,6 @@ pub struct DockApp {
     /// Stable identity key for caching & animations.
     pub id: String,
     pub name: String,
-    pub pinned: bool,
     pub pin_index: Option<usize>,
     pub launch: Option<LaunchTarget>,
     pub icon: IconSource,
@@ -97,25 +96,22 @@ impl DockItem {
     }
 }
 
-fn norm_exe(path: &str) -> String {
-    path.trim().to_ascii_lowercase()
-}
-
 fn pretty_exe_name(path: &str) -> String {
-    let p = PathBuf::from(path);
-    let stem = p
+    let stem = Path::new(path)
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "App".into());
+        .unwrap_or_default()
+        .to_string_lossy();
     let mut chars = stem.chars();
-    match chars.next() {
-        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-        None => stem,
-    }
+    chars
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .chain(chars)
+        .collect()
 }
 
 impl PinnedEntry {
-    pub fn launch_target(&self) -> LaunchTarget {
+    fn launch_target(&self) -> LaunchTarget {
         match &self.kind {
             PinnedKind::Link { path } => LaunchTarget::Link(PathBuf::from(path)),
             PinnedKind::Exe { path, args } => LaunchTarget::Exe {
@@ -126,7 +122,7 @@ impl PinnedEntry {
         }
     }
 
-    pub fn icon_source(&self) -> IconSource {
+    fn icon_source(&self) -> IconSource {
         if let Some(ic) = &self.icon_path
             && !ic.is_empty()
         {
@@ -137,18 +133,14 @@ impl PinnedEntry {
         }
         match &self.kind {
             PinnedKind::Link { path } => {
-                if let Some(exe) = &self.exe {
-                    IconSource::File(PathBuf::from(exe))
-                } else {
-                    IconSource::File(PathBuf::from(path))
-                }
+                IconSource::File(PathBuf::from(self.exe.as_ref().unwrap_or(path)))
             }
             PinnedKind::Exe { path, .. } => IconSource::File(PathBuf::from(path)),
             PinnedKind::Packaged { aumid } => IconSource::Packaged(aumid.clone()),
         }
     }
 
-    pub fn matches_window(&self, win: &RunningWindow) -> bool {
+    fn matches_window(&self, win: &RunningWindow) -> bool {
         let pin_id = self.aumid.as_deref().or(match &self.kind {
             PinnedKind::Packaged { aumid } => Some(aumid.as_str()),
             _ => None,
@@ -200,7 +192,6 @@ fn unpinned_app(win: &RunningWindow, id: String, is_foreground: bool) -> DockApp
     DockApp {
         id,
         name,
-        pinned: false,
         pin_index: None,
         launch,
         icon,
@@ -225,7 +216,6 @@ pub fn merge_items(
         .map(|(idx, p)| DockApp {
             id: p.id.clone(),
             name: p.name.clone(),
-            pinned: true,
             pin_index: Some(idx),
             launch: Some(p.launch_target()),
             icon: p.icon_source(),
@@ -247,25 +237,21 @@ pub fn merge_items(
         if let Some(pin_idx) = pins.iter().position(|p| p.matches_window(win)) {
             let app = &mut apps[pin_idx];
             app.windows.push(win.clone());
-            if is_fg {
-                app.is_foreground = true;
-            }
+            app.is_foreground |= is_fg;
             continue;
         }
 
         let group_key = if let Some(a) = &win.aumid {
             format!("aumid:{}", a.to_ascii_lowercase())
         } else if let Some(e) = &win.exe {
-            format!("exe:{}", norm_exe(e))
+            format!("exe:{}", e.trim().to_ascii_lowercase())
         } else {
             format!("hwnd:{}", win.hwnd)
         };
 
         if let Some(existing) = unpinned.iter_mut().find(|a| a.id == group_key) {
             existing.windows.push(win.clone());
-            if is_fg {
-                existing.is_foreground = true;
-            }
+            existing.is_foreground |= is_fg;
         } else {
             unpinned.push(unpinned_app(win, group_key, is_fg));
         }
@@ -293,30 +279,22 @@ pub enum ClickDecision {
     Launch(LaunchTarget),
     Focus(isize),
     Minimize(isize),
-    CycleFocus(isize),
     None,
 }
 
 pub fn decide_left_click(app: &DockApp, foreground_hwnd: isize) -> ClickDecision {
-    if app.windows.is_empty() {
+    let windows = &app.windows;
+    let Some(first) = windows.first() else {
         return app
             .launch
             .clone()
             .map_or(ClickDecision::None, ClickDecision::Launch);
-    }
-    if app.windows.len() == 1 {
-        let w = &app.windows[0];
-        if w.hwnd == foreground_hwnd && !w.minimized {
-            return ClickDecision::Minimize(w.hwnd);
-        }
-        return ClickDecision::Focus(w.hwnd);
-    }
-    // Multiple windows: if one is currently foreground, cycle to the next window; else focus the first.
-    if let Some(pos) = app.windows.iter().position(|w| w.hwnd == foreground_hwnd) {
-        let next = &app.windows[(pos + 1) % app.windows.len()];
-        ClickDecision::CycleFocus(next.hwnd)
-    } else {
-        ClickDecision::Focus(app.windows[0].hwnd)
+    };
+    match windows.iter().position(|w| w.hwnd == foreground_hwnd) {
+        Some(_) if windows.len() == 1 && !first.minimized => ClickDecision::Minimize(first.hwnd),
+        // Multiple windows: if one is currently foreground, cycle to the next window.
+        Some(pos) => ClickDecision::Focus(windows[(pos + 1) % windows.len()].hwnd),
+        None => ClickDecision::Focus(first.hwnd),
     }
 }
 
@@ -442,7 +420,7 @@ mod tests {
         assert_eq!(items.len(), 5); // Code, Notepad, Separator, Downloads, RecycleBin
         match &items[0] {
             DockItem::App(a) => {
-                assert!(a.pinned && a.is_running() && a.is_foreground);
+                assert!(a.pin_index.is_some() && a.is_running() && a.is_foreground);
                 assert_eq!(a.windows.len(), 1);
             }
             _ => panic!("expected pinned app"),
@@ -455,7 +433,6 @@ mod tests {
         let mut app = DockApp {
             id: "a".into(),
             name: "A".into(),
-            pinned: true,
             pin_index: Some(0),
             launch: Some(LaunchTarget::Exe {
                 path: PathBuf::from("a.exe"),
@@ -488,7 +465,7 @@ mod tests {
             aumid: None,
             minimized: false,
         });
-        assert_eq!(decide_left_click(&app, 5), ClickDecision::CycleFocus(6));
+        assert_eq!(decide_left_click(&app, 5), ClickDecision::Focus(6));
     }
 
     #[test]

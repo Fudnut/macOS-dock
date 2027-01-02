@@ -23,7 +23,7 @@ impl MagnifyStrength {
     }
 
     /// Extra outward pop-out bulge (logical px) away from the screen edge at peak hover.
-    pub const fn pop_lift(self) -> f32 {
+    const fn pop_lift(self) -> f32 {
         match self {
             MagnifyStrength::Off => 0.0,
             MagnifyStrength::Subtle => 5.0,
@@ -48,16 +48,16 @@ pub enum SlotKind {
 }
 
 /// Reach of the magnification bell to each side, measured in icon slots.
-pub const REACH_SLOTS: f32 = 3.0;
+const REACH_SLOTS: f32 = 3.0;
 /// Base gap between adjacent slots (logical px).
-pub const ICON_GAP: f32 = 8.0;
+const ICON_GAP: f32 = 8.0;
 /// Separator thickness along the dock's long axis (logical px).
-pub const SEPARATOR_THICKNESS: f32 = 10.0;
+const SEPARATOR_THICKNESS: f32 = 10.0;
 /// Inner padding at each end of the app strip (logical px).
-pub const STRIP_PADDING: f32 = 12.0;
+const STRIP_PADDING: f32 = 12.0;
 
 /// Raised-cosine bell: 1.0 at distance 0, smoothly 0.0 at `>= reach` with zero slope at both ends.
-pub fn bell(distance: f32, reach: f32) -> f32 {
+fn bell(distance: f32, reach: f32) -> f32 {
     if reach <= 0.0 {
         return 0.0;
     }
@@ -66,12 +66,7 @@ pub fn bell(distance: f32, reach: f32) -> f32 {
 }
 
 /// Magnification scale factor for an icon whose rest center is `distance` px from the pointer.
-pub fn scale_factor(
-    distance: f32,
-    icon_size: f32,
-    strength: MagnifyStrength,
-    presence: f32,
-) -> f32 {
+fn scale_factor(distance: f32, icon_size: f32, strength: MagnifyStrength, presence: f32) -> f32 {
     let reach = REACH_SLOTS * (icon_size + ICON_GAP);
     1.0 + (strength.peak() - 1.0) * presence.clamp(0.0, 1.0) * bell(distance, reach)
 }
@@ -109,10 +104,8 @@ pub fn magnified_spans(
     max_total_len: Option<f32>,
 ) -> (Vec<(f32, f32)>, f32) {
     let (rest, rest_total) = rest_spans(slots, icon_size, max_total_len);
-    if slots.is_empty() || presence <= 0.0001 || strength == MagnifyStrength::Off {
-        return (rest, rest_total);
-    }
-    let Some(ptr) = pointer_along else {
+    let magnifies = presence > 0.0001 && strength != MagnifyStrength::Off;
+    let Some(ptr) = pointer_along.filter(|_| magnifies) else {
         return (rest, rest_total);
     };
 
@@ -131,64 +124,40 @@ pub fn magnified_spans(
 }
 
 fn fit_spans(sizes: Vec<f32>, max_total_len: Option<f32>) -> (Vec<(f32, f32)>, f32) {
-    let gap_count = sizes.len().saturating_sub(1);
+    let gap_count = sizes.len().saturating_sub(1) as f32;
     let content_sum: f32 = sizes.iter().sum();
-    let natural = STRIP_PADDING * 2.0 + content_sum + gap_count as f32 * ICON_GAP;
+    let natural = content_sum + gap_count * ICON_GAP;
 
     // If bounded by available screen width, compress gaps first, then shrink proportionally.
-    let target_len = match max_total_len {
-        Some(limit) if natural > limit => limit.max(STRIP_PADDING * 2.0),
-        _ => natural,
-    };
-
-    let inner = (target_len - STRIP_PADDING * 2.0).max(0.0);
-
-    let (gap, shrink) = if gap_count == 0 {
-        let k = if content_sum > inner && content_sum > 0.0 {
-            inner / content_sum
-        } else {
-            1.0
-        };
-        (0.0, k)
-    } else {
-        let needed_gap = ((inner - content_sum) / gap_count as f32).min(ICON_GAP);
-        if needed_gap >= 2.0 {
-            (needed_gap, 1.0)
-        } else {
-            let room = (inner - gap_count as f32 * 2.0).max(0.0);
-            let k = if content_sum > 0.0 {
-                (room / content_sum).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            (2.0, k)
-        }
-    };
+    let inner = max_total_len.map_or(natural, |limit| {
+        (limit - STRIP_PADDING * 2.0).clamp(0.0, natural)
+    });
+    let gap = ((inner - content_sum) / gap_count.max(1.0)).clamp(2.0, ICON_GAP);
+    let shrink = ((inner - gap_count * gap).max(0.0) / content_sum).min(1.0);
 
     let mut pos = STRIP_PADDING;
-    let mut out = Vec::with_capacity(sizes.len());
-    for (i, w) in sizes.into_iter().enumerate() {
-        if i > 0 {
-            pos += gap;
-        }
-        let sw = w * shrink;
-        out.push((pos, sw));
-        pos += sw;
-    }
-    let total = pos + STRIP_PADDING;
-    (out, total)
+    let spans: Vec<_> = sizes
+        .into_iter()
+        .map(|w| {
+            let span = (pos, w * shrink);
+            pos += span.1 + gap;
+            span
+        })
+        .collect();
+    let end = spans.last().map_or(STRIP_PADDING, |(start, w)| start + w);
+    (spans, end + STRIP_PADDING)
 }
 
 /// Critically-damped spring for silky smooth presence, auto-hide slide, and drag reorder transitions.
 #[derive(Clone, Copy, Debug)]
 pub struct Spring {
     pub value: f32,
-    pub velocity: f32,
+    velocity: f32,
     pub target: f32,
     /// Angular frequency (rad/s); higher = snappier (~18-24 feels macOS-native).
-    pub stiffness: f32,
+    stiffness: f32,
     /// Damping ratio (1.0 = critically damped, <1.0 = slight bounce).
-    pub damping: f32,
+    damping: f32,
 }
 
 impl Spring {
@@ -206,40 +175,29 @@ impl Spring {
         self.target = target;
     }
 
-    pub fn snap(&mut self, value: f32) {
-        self.value = value;
-        self.target = value;
-        self.velocity = 0.0;
-    }
-
     /// Advances the spring by `dt` seconds. Returns `true` if still in motion.
     pub fn step(&mut self, dt: f32) -> bool {
-        let dt = dt.clamp(0.0, 0.05);
-        if self.is_settled() {
+        if !self.is_settled() {
+            // Semi-implicit Euler in substeps for guaranteed numerical stability even at 30fps.
+            let steps = 4;
+            let h = dt.clamp(0.0, 0.05) / steps as f32;
+            let omega = self.stiffness;
+            for _ in 0..steps {
+                let x = self.value - self.target;
+                let accel = -2.0 * self.damping * omega * self.velocity - omega * omega * x;
+                self.velocity += accel * h;
+                self.value += self.velocity * h;
+            }
+        }
+        let settled = self.is_settled();
+        if settled {
             self.value = self.target;
             self.velocity = 0.0;
-            return false;
         }
-        // Semi-implicit Euler in substeps for guaranteed numerical stability even at 30fps.
-        let steps = 4;
-        let h = dt / steps as f32;
-        let omega = self.stiffness;
-        for _ in 0..steps {
-            let x = self.value - self.target;
-            let accel = -2.0 * self.damping * omega * self.velocity - omega * omega * x;
-            self.velocity += accel * h;
-            self.value += self.velocity * h;
-        }
-        if self.is_settled() {
-            self.value = self.target;
-            self.velocity = 0.0;
-            false
-        } else {
-            true
-        }
+        !settled
     }
 
-    pub fn is_settled(&self) -> bool {
+    fn is_settled(&self) -> bool {
         (self.value - self.target).abs() < 0.0015 && self.velocity.abs() < 0.005
     }
 }

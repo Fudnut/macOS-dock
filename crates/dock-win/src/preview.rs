@@ -9,31 +9,30 @@ use std::ffi::c_void;
 
 use dock_core::geometry::{DockEdge, Rect, place_popup_inward};
 use dock_core::model::RunningWindow;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
     DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmQueryThumbnailSourceSize,
-    DwmRegisterThumbnail, DwmSetWindowAttribute, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties,
+    DwmRegisterThumbnail, DwmUnregisterThumbnail, DwmUpdateThumbnailProperties,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    DeleteObject, DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, HDC, HGDIOBJ, InvalidateRect,
+    BeginPaint, CLEARTYPE_QUALITY, CreateFontW, CreateSolidBrush, DT_CENTER, DT_END_ELLIPSIS,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_CHARSET,
+    FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_SEMIBOLD, FillRect, HDC, InvalidateRect,
     PAINTSTRUCT, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, HWND_TOPMOST, IDC_ARROW,
     IsWindowVisible, LoadCursorW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
     SetWindowPos, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{BOOL, w};
+use windows::core::w;
 
 use crate::actions::{close_window, focus_window};
-use crate::to_wide;
+use crate::{lparam_point, set_window_attribute, to_wide, track_mouse_leave};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const BASE_CARD_W: f32 = 216.0;
@@ -45,19 +44,28 @@ const MAX_CARDS: usize = 6;
 struct CardEntry {
     hwnd: isize,
     title: String,
-    card_rect: RECT,
-    close_rect: RECT,
-    thumb: isize,
+    card_rect: Rect,
+    close_rect: Rect,
+    thumb: Option<isize>,
 }
+
+type Hover = Option<(usize, bool)>;
 
 struct PreviewState {
     light_theme: bool,
     scale: f32,
     title_h: i32,
     cards: Vec<CardEntry>,
-    hover_card: Option<usize>,
-    hover_close: Option<usize>,
+    hover: Hover,
     tracking_mouse: bool,
+}
+
+impl PreviewState {
+    fn card_at(&self, lparam: LPARAM) -> Hover {
+        let (x, y) = lparam_point(lparam);
+        let i = self.cards.iter().position(|c| c.card_rect.contains(x, y))?;
+        Some((i, self.cards[i].close_rect.contains(x, y)))
+    }
 }
 
 thread_local! {
@@ -67,57 +75,33 @@ thread_local! {
             scale: 1.0,
             title_h: 26,
             cards: Vec::new(),
-            hover_card: None,
-            hover_close: None,
+            hover: None,
             tracking_mouse: false,
         })
     };
 }
 
-fn pt_in_rect(r: RECT, x: i32, y: i32) -> bool {
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+fn to_win(r: Rect) -> RECT {
+    RECT {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
 }
 
-fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
-    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    let (changed, need_track) = PREVIEW_STATE.with(|s| {
-        let Ok(mut st) = s.try_borrow_mut() else {
-            return (false, false);
-        };
-        let need_t = !st.tracking_mouse;
-        st.tracking_mouse = true;
-        let mut hc = None;
-        let mut hclose = None;
-        for (i, c) in st.cards.iter().enumerate() {
-            if pt_in_rect(c.card_rect, x, y) {
-                hc = Some(i);
-                if pt_in_rect(c.close_rect, x, y) {
-                    hclose = Some(i);
-                }
-                break;
-            }
-        }
-        let diff = hc != st.hover_card || hclose != st.hover_close;
-        st.hover_card = hc;
-        st.hover_close = hclose;
-        (diff, need_t)
+fn set_hover(hwnd: HWND, hover: Hover, tracking_mouse: bool) {
+    let (changed, was_tracking) = PREVIEW_STATE.with_borrow_mut(|st| {
+        (
+            std::mem::replace(&mut st.hover, hover) != hover,
+            std::mem::replace(&mut st.tracking_mouse, tracking_mouse),
+        )
     });
-    if need_track {
-        let mut tme = TRACKMOUSEEVENT {
-            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-            dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
-            dwHoverTime: 0,
-        };
-        // SAFETY: `tme` is a live local with its true `cbSize`, and `hwnd` is the popup that is
-        // processing this message.
-        unsafe {
-            let _ = TrackMouseEvent(&mut tme);
-        }
+    if tracking_mouse && !was_tracking {
+        track_mouse_leave(hwnd);
     }
     if changed {
-        // SAFETY: `hwnd` is the popup that is processing this message, and the `None` rectangle
+        // SAFETY: `hwnd` is the popup that is processing a mouse message. The `None` rectangle
         // selects its full client area.
         unsafe {
             let _ = InvalidateRect(Some(hwnd), None, false);
@@ -125,151 +109,92 @@ fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
     }
 }
 
-fn on_mouse_leave(hwnd: HWND) {
-    let changed = PREVIEW_STATE.with(|s| {
-        let Ok(mut st) = s.try_borrow_mut() else {
-            return false;
-        };
-        st.tracking_mouse = false;
-        let diff = st.hover_card.is_some() || st.hover_close.is_some();
-        st.hover_card = None;
-        st.hover_close = None;
-        diff
-    });
-    if changed {
-        // SAFETY: `hwnd` is the popup that is processing `WM_MOUSELEAVE`, and the call takes no
-        // rectangle pointer.
-        unsafe {
-            let _ = InvalidateRect(Some(hwnd), None, false);
-        }
-    }
-}
-
 fn on_left_button_down(hwnd: HWND, lparam: LPARAM) {
-    let x = (lparam.0 & 0xFFFF) as i16 as i32;
-    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-    let action = PREVIEW_STATE.with(|s| {
-        let Ok(st) = s.try_borrow() else {
-            return None;
-        };
-        for c in &st.cards {
-            if pt_in_rect(c.close_rect, x, y) {
-                return Some((true, c.hwnd));
-            }
-            if pt_in_rect(c.card_rect, x, y) {
-                return Some((false, c.hwnd));
-            }
-        }
-        None
+    let clicked = PREVIEW_STATE.with_borrow(|st| {
+        st.card_at(lparam)
+            .map(|(i, on_close)| (st.cards[i].hwnd, on_close))
     });
-    if let Some((is_close, target_hwnd)) = action {
-        if is_close {
-            close_window(target_hwnd);
-        } else {
-            focus_window(target_hwnd);
-        }
-        // SAFETY: `hwnd` is the popup that is processing this click, and the call is on the thread
-        // that owns it.
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
+    let Some((target, on_close)) = clicked else {
+        return;
+    };
+    if on_close {
+        close_window(target);
+    } else {
+        focus_window(target);
+    }
+    // SAFETY: `hwnd` is the popup that is processing this click, and the call is on the thread
+    // that owns it.
+    let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+}
+
+fn fill(hdc: HDC, rect: Rect, rgb: u32) {
+    // SAFETY: `hdc` is the paint context that `on_paint` keeps open during this call. The brush is
+    // created here and deleted once after its fill.
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(rgb));
+        FillRect(hdc, &to_win(rect), brush);
+        let _ = DeleteObject(brush.into());
     }
 }
 
-fn paint_card(
-    hdc: HDC,
-    st: &PreviewState,
-    idx: usize,
-    c: &CardEntry,
-    card_rgb: u32,
-    card_hover_rgb: u32,
-) {
-    let close_hover_rgb = 0x003A3AE0; // red in BGR
-    // SAFETY: `hdc` is the paint context that `on_paint` keeps open during this call. Each brush is
-    // created here and deleted once after its fill. The text buffers are live slices, and without
-    // `DT_MODIFYSTRING` the ellipsis does not write past them.
+fn paint_card(hdc: HDC, st: &PreviewState, c: &CardEntry, hover: Option<bool>) {
+    let card_rgb = match (st.light_theme, hover.is_some()) {
+        (true, false) => 0x00FFFFFF,
+        (true, true) => 0x00EAEAEA,
+        (false, false) => 0x002E2C2A,
+        (false, true) => 0x003D3A37,
+    };
+    fill(hdc, c.card_rect, card_rgb);
+    if hover == Some(true) {
+        fill(hdc, c.close_rect, 0x003A3AE0); // red in BGR
+    }
+    let mut title_rc = RECT {
+        left: c.card_rect.left + 8,
+        top: c.card_rect.top + 2,
+        right: c.close_rect.left - 4,
+        bottom: c.card_rect.top + st.title_h,
+    };
+    let line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+    // SAFETY: `hdc` is the paint context that `on_paint` keeps open during this call. The text
+    // buffers are live slices, and without `DT_MODIFYSTRING` the ellipsis does not write past them.
     unsafe {
-        let fill = CreateSolidBrush(COLORREF(if st.hover_card == Some(idx) {
-            card_hover_rgb
-        } else {
-            card_rgb
-        }));
-        FillRect(hdc, &c.card_rect, fill);
-        let _ = DeleteObject(HGDIOBJ(fill.0));
-
-        if st.hover_close == Some(idx) {
-            let rb = CreateSolidBrush(COLORREF(close_hover_rgb));
-            FillRect(hdc, &c.close_rect, rb);
-            let _ = DeleteObject(HGDIOBJ(rb.0));
-        }
-
-        let mut title_rc = RECT {
-            left: c.card_rect.left + 8,
-            top: c.card_rect.top + 2,
-            right: c.close_rect.left - 4,
-            bottom: c.card_rect.top + st.title_h,
-        };
-        let mut title_w = to_wide(&c.title);
         DrawTextW(
             hdc,
-            &mut title_w,
+            &mut to_wide(&c.title),
             &mut title_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            line | DT_END_ELLIPSIS,
         );
-
-        let mut x_rc = c.close_rect;
-        let mut x_txt = to_wide("×");
         DrawTextW(
             hdc,
-            &mut x_txt,
-            &mut x_rc,
-            DT_SINGLELINE | DT_VCENTER | windows::Win32::Graphics::Gdi::DT_CENTER,
+            &mut to_wide("×"),
+            &mut to_win(c.close_rect),
+            line | DT_CENTER,
         );
     }
 }
 
 fn on_paint(hwnd: HWND) {
     // SAFETY: `hwnd` is the popup that is processing `WM_PAINT`. `BeginPaint` and `EndPaint` are
-    // paired on the local `ps`. The brush is deleted after its fill, and the font after the old
-    // font is selected again.
+    // paired on the local `ps`. The font is deleted after the old font is selected again.
     unsafe {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         let mut client = RECT::default();
         let _ = GetClientRect(hwnd, &mut client);
 
-        PREVIEW_STATE.with(|s| {
-            let Ok(st) = s.try_borrow() else {
-                return;
-            };
-            let bg_rgb = if st.light_theme {
-                0x00F3F3F3
+        PREVIEW_STATE.with_borrow(|st| {
+            let (background, text) = if st.light_theme {
+                (0x00F3F3F3, 0x001A1A1A)
             } else {
-                0x00242220
+                (0x00242220, 0x00F2F2F2)
             };
-            let card_rgb = if st.light_theme {
-                0x00FFFFFF
-            } else {
-                0x002E2C2A
-            };
-            let card_hover_rgb = if st.light_theme {
-                0x00EAEAEA
-            } else {
-                0x003D3A37
-            };
-            let fg_rgb = if st.light_theme {
-                0x001A1A1A
-            } else {
-                0x00F2F2F2
-            };
-
-            let bg = CreateSolidBrush(COLORREF(bg_rgb));
-            FillRect(hdc, &client, bg);
-            let _ = DeleteObject(HGDIOBJ(bg.0));
-
-            let font_px = -((13.0 * st.scale).round() as i32).max(12);
+            fill(
+                hdc,
+                Rect::new(client.left, client.top, client.right, client.bottom),
+                background,
+            );
             let font = CreateFontW(
-                font_px,
+                -((13.0 * st.scale).round() as i32),
                 0,
                 0,
                 0,
@@ -277,23 +202,22 @@ fn on_paint(hwnd: HWND) {
                 0,
                 0,
                 0,
-                windows::Win32::Graphics::Gdi::FONT_CHARSET(0),
-                windows::Win32::Graphics::Gdi::FONT_OUTPUT_PRECISION(0),
-                windows::Win32::Graphics::Gdi::FONT_CLIP_PRECISION(0),
-                windows::Win32::Graphics::Gdi::FONT_QUALITY(5), // CLEARTYPE_QUALITY
+                FONT_CHARSET(0),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                CLEARTYPE_QUALITY,
                 0,
                 w!("Segoe UI"),
             );
-            let old_font = SelectObject(hdc, HGDIOBJ(font.0));
+            let old_font = SelectObject(hdc, font.into());
             SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, COLORREF(fg_rgb));
-
-            for (idx, c) in st.cards.iter().enumerate() {
-                paint_card(hdc, &st, idx, c, card_rgb, card_hover_rgb);
+            SetTextColor(hdc, COLORREF(text));
+            for (i, c) in st.cards.iter().enumerate() {
+                let hover = st.hover.filter(|(card, _)| *card == i);
+                paint_card(hdc, st, c, hover.map(|(_, on_close)| on_close));
             }
-
             SelectObject(hdc, old_font);
-            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteObject(font.into());
         });
 
         let _ = EndPaint(hwnd, &ps);
@@ -308,80 +232,58 @@ unsafe extern "system" fn preview_wndproc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
-            on_mouse_move(hwnd, lparam);
-            LRESULT(0)
+            let hover = PREVIEW_STATE.with_borrow(|st| st.card_at(lparam));
+            set_hover(hwnd, hover, true);
         }
-        WM_MOUSELEAVE => {
-            on_mouse_leave(hwnd);
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            on_left_button_down(hwnd, lparam);
-            LRESULT(0)
-        }
-        WM_PAINT => {
-            on_paint(hwnd);
-            LRESULT(0)
-        }
+        WM_MOUSELEAVE => set_hover(hwnd, None, false),
+        WM_LBUTTONDOWN => on_left_button_down(hwnd, lparam),
+        WM_PAINT => on_paint(hwnd),
         // SAFETY: These are the unchanged arguments that Windows passed to this window procedure
         // for the current message.
-        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+    LRESULT(0)
 }
 
-fn register_thumbnail(popup: HWND, source: isize, thumb_area: RECT) -> isize {
+fn register_thumbnail(popup: HWND, source: isize, area: Rect) -> Option<isize> {
     // SAFETY: `popup` is the live window of the calling `HoverPreview`, and Windows checks
-    // `source`. `t` is used only after a successful registration, and is either returned to the
+    // `source`. `thumb` is used only after a successful registration, and is either returned to the
     // caller or unregistered. `props` is a live local.
     unsafe {
-        let mut thumb = 0isize;
-        if let Ok(t) = DwmRegisterThumbnail(popup, HWND(source as *mut c_void)) {
-            let src_size = DwmQueryThumbnailSourceSize(t).unwrap_or(SIZE { cx: 16, cy: 9 });
-            let dest = fit_aspect(thumb_area, src_size.cx.max(1), src_size.cy.max(1));
-            let props = DWM_THUMBNAIL_PROPERTIES {
-                dwFlags: DWM_TNP_RECTDESTINATION
-                    | DWM_TNP_VISIBLE
-                    | DWM_TNP_OPACITY
-                    | DWM_TNP_SOURCECLIENTAREAONLY,
-                rcDestination: dest,
-                opacity: 255,
-                fVisible: BOOL(1),
-                fSourceClientAreaOnly: BOOL(0),
-                ..Default::default()
-            };
-            if DwmUpdateThumbnailProperties(t, &props).is_ok() {
-                thumb = t;
-            } else {
-                let _ = DwmUnregisterThumbnail(t);
-            }
+        let thumb = DwmRegisterThumbnail(popup, HWND(source as *mut c_void)).ok()?;
+        let size = DwmQueryThumbnailSourceSize(thumb).unwrap_or(SIZE { cx: 16, cy: 9 });
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: to_win(fit_aspect(area, size)),
+            opacity: 255,
+            fVisible: true.into(),
+            fSourceClientAreaOnly: false.into(),
+            ..Default::default()
+        };
+        if DwmUpdateThumbnailProperties(thumb, &props).is_err() {
+            let _ = DwmUnregisterThumbnail(thumb);
+            return None;
         }
-        thumb
+        Some(thumb)
     }
 }
 
 fn card_entry(
     popup: HWND,
     w: &RunningWindow,
-    card_rect: RECT,
+    card_rect: Rect,
     title_h: i32,
     close_sz: i32,
 ) -> CardEntry {
-    let close_rect = RECT {
-        left: card_rect.right - close_sz - 4,
-        top: card_rect.top + (title_h - close_sz).max(2) / 2,
-        right: card_rect.right - 4,
-        bottom: card_rect.top + (title_h - close_sz).max(2) / 2 + close_sz,
-    };
-
-    let thumb_area = RECT {
-        left: card_rect.left + 6,
-        top: card_rect.top + title_h + 2,
-        right: card_rect.right - 6,
-        bottom: card_rect.bottom - 6,
-    };
-
-    let thumb = register_thumbnail(popup, w.hwnd, thumb_area);
-
+    let thumb_area = Rect::new(
+        card_rect.left + 6,
+        card_rect.top + title_h + 2,
+        card_rect.right - 6,
+        card_rect.bottom - 6,
+    );
     CardEntry {
         hwnd: w.hwnd,
         title: if w.title.is_empty() {
@@ -390,15 +292,19 @@ fn card_entry(
             w.title.clone()
         },
         card_rect,
-        close_rect,
-        thumb,
+        close_rect: Rect::from_xywh(
+            card_rect.right - close_sz - 4,
+            card_rect.top + (title_h - close_sz) / 2,
+            close_sz,
+            close_sz,
+        ),
+        thumb: register_thumbnail(popup, w.hwnd, thumb_area),
     }
 }
 
 /// Manages a reusable hover-preview popup window with live DWM thumbnails.
 pub struct HoverPreview {
     hwnd: HWND,
-    visible: bool,
     showing_app_id: Option<String>,
     screen_rect: Rect,
     anchor_rect: Rect,
@@ -407,8 +313,7 @@ pub struct HoverPreview {
 impl HoverPreview {
     pub fn new() -> anyhow::Result<Self> {
         // SAFETY: The class name is static and `preview_wndproc` has the `WNDPROC` signature and
-        // lives as long as the process. `cls` and `corner` are live locals for the calls that read
-        // them, and the size of `corner` is passed.
+        // lives as long as the process. `cls` is a live local for the call that reads it.
         unsafe {
             let hinst = GetModuleHandleW(None)?;
             let cls = WNDCLASSW {
@@ -422,7 +327,7 @@ impl HoverPreview {
 
             let hwnd = CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                w!("MacosDockPreviewPopup"),
+                cls.lpszClassName,
                 w!(""),
                 WS_POPUP,
                 0,
@@ -435,17 +340,9 @@ impl HoverPreview {
                 None,
             )?;
 
-            let corner = DWMWCP_ROUND;
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_WINDOW_CORNER_PREFERENCE,
-                (&raw const corner).cast(),
-                size_of_val(&corner) as u32,
-            );
-
+            set_window_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
             Ok(Self {
                 hwnd,
-                visible: false,
                 showing_app_id: None,
                 screen_rect: Rect::default(),
                 anchor_rect: Rect::default(),
@@ -456,24 +353,18 @@ impl HoverPreview {
     pub fn is_visible(&self) -> bool {
         // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and the call takes
         // no pointer.
-        self.visible && unsafe { IsWindowVisible(self.hwnd).as_bool() }
+        unsafe { IsWindowVisible(self.hwnd).as_bool() }
     }
 
     /// Reconciles cached state if the popup closed itself on a card/close click.
     pub fn sync_visible(&mut self) {
-        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. The call only asks
-        // for its state.
-        if self.visible && !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
-            self.unregister_all();
-            self.visible = false;
-            self.showing_app_id = None;
+        if !self.is_visible() {
+            self.hide();
         }
     }
 
     pub fn showing_app_id(&self) -> Option<&str> {
-        self.is_visible()
-            .then_some(self.showing_app_id.as_deref())
-            .flatten()
+        self.showing_app_id.as_deref().filter(|_| self.is_visible())
     }
 
     pub fn screen_rect(&self) -> Rect {
@@ -489,19 +380,13 @@ impl HoverPreview {
     }
 
     fn unregister_all(&self) {
-        PREVIEW_STATE.with(|s| {
-            let mut st = s.borrow_mut();
-            for c in st.cards.drain(..) {
-                if c.thumb != 0 {
-                    // SAFETY: `c.thumb` is a successful registration, because failures are stored
-                    // as 0. `drain` removes the card, so it is unregistered only once.
-                    unsafe {
-                        let _ = DwmUnregisterThumbnail(c.thumb);
-                    }
-                }
+        PREVIEW_STATE.with_borrow_mut(|st| {
+            for thumb in st.cards.drain(..).filter_map(|c| c.thumb) {
+                // SAFETY: `thumb` is a successful registration, and `drain` removes its card, so it
+                // is unregistered only once.
+                let _ = unsafe { DwmUnregisterThumbnail(thumb) };
             }
-            st.hover_card = None;
-            st.hover_close = None;
+            st.hover = None;
             st.tracking_mouse = false;
         });
     }
@@ -520,41 +405,38 @@ impl HoverPreview {
         scale: f32,
         light_theme: bool,
     ) {
-        self.sync_visible();
         if windows.is_empty() {
             self.hide();
             return;
         }
-        if self.is_visible() && self.showing_app_id.as_deref() == Some(app_id) {
+        if self.showing_app_id() == Some(app_id) {
             return;
         }
-
         self.unregister_all();
 
-        let s = scale.max(1.0);
-        let count = windows.len().min(MAX_CARDS);
-        let card_pad = (BASE_CARD_PAD * s).round() as i32;
-        let max_avail_w = (monitor.width() - 32 - card_pad * (count as i32 + 1)).max(120);
-        let card_w = ((BASE_CARD_W * s).round() as i32).min(max_avail_w / count as i32);
-        let card_h = (BASE_CARD_H * s).round() as i32;
-        let title_h = (BASE_TITLE_H * s).round() as i32;
-        let close_sz = (20.0 * s).round() as i32;
-        let gap = (8.0 * s).round() as i32;
+        let scale = scale.max(1.0);
+        let px = |base: f32| (base * scale).round() as i32;
+        let count = windows.len().min(MAX_CARDS) as i32;
+        let (pad, card_h, title_h) = (px(BASE_CARD_PAD), px(BASE_CARD_H), px(BASE_TITLE_H));
+        let max_cards_w = (monitor.width() - 32 - pad * (count + 1)).max(120);
+        let card_w = px(BASE_CARD_W).min(max_cards_w / count);
+        let rect = place_popup_inward(
+            anchor_screen,
+            pad + count * (card_w + pad),
+            card_h + pad * 2,
+            px(8.0),
+            edge,
+            monitor,
+        );
 
-        let popup_w = card_pad + count as i32 * (card_w + card_pad);
-        let popup_h = card_h + card_pad * 2;
-        let rect = place_popup_inward(anchor_screen, popup_w, popup_h, gap, edge, monitor);
-
-        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. `dark` is the `BOOL`
-        // that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed with its size.
+        set_window_attribute(
+            self.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            (!light_theme).into(),
+        );
+        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and the calls take
+        // no pointer.
         unsafe {
-            let dark = BOOL::from(!light_theme);
-            let _ = DwmSetWindowAttribute(
-                self.hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&raw const dark).cast(),
-                size_of_val(&dark) as u32,
-            );
             let _ = SetWindowPos(
                 self.hwnd,
                 Some(HWND_TOPMOST),
@@ -564,71 +446,50 @@ impl HoverPreview {
                 rect.height(),
                 SWP_NOACTIVATE,
             );
-
-            let mut cards = Vec::with_capacity(count);
-            for (i, w) in windows.iter().take(count).enumerate() {
-                let cx = card_pad + i as i32 * (card_w + card_pad);
-                let cy = card_pad;
-                let card_rect = RECT {
-                    left: cx,
-                    top: cy,
-                    right: cx + card_w,
-                    bottom: cy + card_h,
-                };
-                cards.push(card_entry(self.hwnd, w, card_rect, title_h, close_sz));
-            }
-
-            PREVIEW_STATE.with(|s| {
-                let mut st = s.borrow_mut();
-                st.light_theme = light_theme;
-                st.scale = scale.max(1.0);
-                st.title_h = title_h;
-                st.cards = cards;
-                st.hover_card = None;
-                st.hover_close = None;
-                st.tracking_mouse = false;
+            let cards = (0..count)
+                .zip(windows)
+                .map(|(i, w)| {
+                    let card_rect = Rect::from_xywh(pad + i * (card_w + pad), pad, card_w, card_h);
+                    card_entry(self.hwnd, w, card_rect, title_h, px(20.0))
+                })
+                .collect();
+            PREVIEW_STATE.set(PreviewState {
+                light_theme,
+                scale,
+                title_h,
+                cards,
+                hover: None,
+                tracking_mouse: false,
             });
-
             let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }
 
-        self.visible = true;
         self.showing_app_id = Some(app_id.to_string());
         self.screen_rect = rect;
         self.anchor_rect = anchor_screen;
-        let _ = POINT::default();
     }
 
     pub fn hide(&mut self) {
-        if !self.visible {
-            return;
+        if self.showing_app_id.take().is_some() {
+            self.unregister_all();
+            // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and hiding it
+            // involves no pointer.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
         }
-        self.unregister_all();
-        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and hiding it
-        // involves no pointer.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-        self.visible = false;
-        self.showing_app_id = None;
     }
 }
 
-fn fit_aspect(area: RECT, src_w: i32, src_h: i32) -> RECT {
-    let aw = (area.right - area.left).max(1) as f32;
-    let ah = (area.bottom - area.top).max(1) as f32;
-    let scale = (aw / src_w as f32).min(ah / src_h as f32);
-    let dw = (src_w as f32 * scale).round() as i32;
-    let dh = (src_h as f32 * scale).round() as i32;
-    let left = area.left + ((area.right - area.left) - dw) / 2;
-    let top = area.top + ((area.bottom - area.top) - dh) / 2;
-    RECT {
-        left,
-        top,
-        right: left + dw,
-        bottom: top + dh,
-    }
+fn fit_aspect(area: Rect, source: SIZE) -> Rect {
+    let (w, h) = (source.cx.max(1) as f32, source.cy.max(1) as f32);
+    let scale = (area.width() as f32 / w).min(area.height() as f32 / h);
+    let (w, h) = ((w * scale).round() as i32, (h * scale).round() as i32);
+    Rect::from_xywh(
+        area.left + (area.width() - w) / 2,
+        area.top + (area.height() - h) / 2,
+        w,
+        h,
+    )
 }
 
 impl Drop for HoverPreview {

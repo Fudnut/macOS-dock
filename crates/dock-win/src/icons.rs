@@ -9,19 +9,21 @@ use dock_core::model::{IconSource, Place};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GetDIBits, GetObjectW, HBITMAP, HGDIOBJ,
+    GetDIBits, GetObjectW, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
     IShellItemImageFactory, SHCreateItemFromParsingName, SHQUERYRBINFO, SHQueryRecycleBinW,
     SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG,
-    ICON_SMALL2, ICONINFO, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
+    GCLP_HICON, GCLP_HICONSM, GetClassLongPtrW, GetIconInfo, HICON, ICON_BIG, ICON_SMALL2,
+    ICONINFO, PrivateExtractIconsW, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_GETICON,
 };
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 
 use crate::to_wide;
+
+const ICON_PX: i32 = 128;
 
 /// Premultiplied BGRA bitmap ready for Direct2D `CreateBitmap`.
 #[derive(Clone, Debug)]
@@ -31,34 +33,27 @@ pub struct IconBitmap {
     pub bgra: Vec<u8>,
 }
 
-/// Extracts top-down premultiplied BGRA pixels from an `HBITMAP`.
-fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<IconBitmap> {
-    if hbmp.0.is_null() {
-        return None;
-    }
+/// Reads the top-down BGRA pixels of an `HBITMAP` as they are.
+fn read_pixels(bitmap: HBITMAP) -> Option<IconBitmap> {
     // SAFETY: `bm` is a local `BITMAP` and its true size is passed. `bgra` holds `w * h * 4` bytes,
     // which is exactly `h` lines of 32-bit pixels, and a 32-bit `BI_RGB` bitmap has no color table
     // that could overrun `bmi`. `hdc` is created here and deleted once.
     unsafe {
         let mut bm = BITMAP::default();
-        if GetObjectW(
-            HGDIOBJ(hbmp.0),
+        GetObjectW(
+            bitmap.into(),
             size_of::<BITMAP>() as i32,
             Some((&raw mut bm).cast::<c_void>()),
-        ) == 0
-        {
-            return None;
-        }
-        let w = bm.bmWidth.max(0) as u32;
-        let h = bm.bmHeight.unsigned_abs();
-        if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        );
+        let (width, height) = (bm.bmWidth, bm.bmHeight);
+        if !(1..=1024).contains(&width) || !(1..=1024).contains(&height) {
             return None;
         }
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                biHeight: -(h as i32), // top-down
+                biWidth: width,
+                biHeight: -height, // top-down
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -66,199 +61,141 @@ fn hbitmap_to_bgra(hbmp: HBITMAP) -> Option<IconBitmap> {
             },
             ..Default::default()
         };
-        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        let (width, height) = (width as u32, height as u32);
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
         let hdc = CreateCompatibleDC(None);
-        if hdc.0.is_null() {
-            return None;
-        }
         let lines = GetDIBits(
             hdc,
-            hbmp,
+            bitmap,
             0,
-            h,
+            height,
             Some(bgra.as_mut_ptr().cast::<c_void>()),
             &mut bmi,
             DIB_RGB_COLORS,
         );
         let _ = DeleteDC(hdc);
-        if lines == 0 {
-            return None;
-        }
-        fixup_and_premultiply(&mut bgra);
-        Some(IconBitmap {
-            width: w,
-            height: h,
+        (lines != 0).then_some(IconBitmap {
+            width,
+            height,
             bgra,
         })
     }
 }
 
-/// Converts straight-alpha BGRA to premultiplied BGRA, fixing legacy 32-bpp icons that leave alpha = 0.
-fn fixup_and_premultiply(bgra: &mut [u8]) {
-    let any_alpha = bgra.chunks_exact(4).any(|p| p[3] != 0);
-    if !any_alpha {
-        for p in bgra.chunks_exact_mut(4) {
-            if p[0] != 0 || p[1] != 0 || p[2] != 0 {
-                p[3] = 255;
-            }
-        }
-        return;
-    }
-    for p in bgra.chunks_exact_mut(4) {
-        let a = p[3] as u32;
-        if a == 0 {
-            p[0] = 0;
-            p[1] = 0;
-            p[2] = 0;
-        } else if a < 255 {
-            p[0] = ((p[0] as u32 * a + 127) / 255) as u8;
-            p[1] = ((p[1] as u32 * a + 127) / 255) as u8;
-            p[2] = ((p[2] as u32 * a + 127) / 255) as u8;
+fn has_alpha(image: &IconBitmap) -> bool {
+    image.bgra.chunks_exact(4).any(|p| p[3] != 0)
+}
+
+fn premultiplied(mut image: IconBitmap) -> IconBitmap {
+    for p in image.bgra.chunks_exact_mut(4) {
+        let alpha = u32::from(p[3]);
+        for color in &mut p[..3] {
+            *color = ((u32::from(*color) * alpha + 127) / 255) as u8;
         }
     }
+    image
 }
 
 /// Extracts premultiplied BGRA pixels from an `HICON` without destroying the caller's `HICON`.
-pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmap> {
-    if hicon.0.is_null() {
-        return None;
+pub fn hicon_to_bgra(icon: HICON) -> Option<IconBitmap> {
+    let mut info = ICONINFO::default();
+    // SAFETY: `GetIconInfo` fails for an invalid `icon`. On success it gives a new mask bitmap and,
+    // for a color icon, a new color bitmap. Each one gets one owner, which deletes it.
+    let (color, mask) = unsafe {
+        GetIconInfo(icon, &mut info).ok()?;
+        (Owned::new(info.hbmColor), Owned::new(info.hbmMask))
+    };
+    let mut image = read_pixels(*color)?;
+    // If legacy icon had zero alpha across color bitmap, apply transparency from mask bitmap.
+    if !has_alpha(&image) {
+        let mask = read_pixels(*mask)?;
+        for (p, m) in image
+            .bgra
+            .chunks_exact_mut(4)
+            .zip(mask.bgra.chunks_exact(4))
+        {
+            p[3] = if m[0] == 0 { 255 } else { 0 };
+        }
     }
-    // SAFETY: `GetIconInfo` fails for an invalid `hicon`. On success it gives a new mask bitmap
-    // and, for a color icon, a new color bitmap. This function owns them and deletes each one once
-    // after its last use.
-    unsafe {
-        let mut info = ICONINFO::default();
-        if GetIconInfo(hicon, &mut info).is_err() {
-            return None;
-        }
-        let color_bmp = info.hbmColor;
-        let mask_bmp = info.hbmMask;
-
-        let result = if !color_bmp.0.is_null() {
-            let mut img = hbitmap_to_bgra(color_bmp);
-            // If legacy icon had zero alpha across color bitmap, apply transparency from mask bitmap.
-            if let Some(ref mut bmp) = img
-                && !mask_bmp.0.is_null()
-                && bmp.bgra.chunks_exact(4).all(|p| p[3] == 0)
-                && let Some(mask) = hbitmap_to_bgra(mask_bmp)
-                && mask.width == bmp.width
-                && mask.height == bmp.height
-            {
-                for (px, mp) in bmp.bgra.chunks_exact_mut(4).zip(mask.bgra.chunks_exact(4)) {
-                    px[3] = if mp[0] == 0 { 255 } else { 0 };
-                    if px[3] == 0 {
-                        px[0] = 0;
-                        px[1] = 0;
-                        px[2] = 0;
-                    }
-                }
-            }
-            img
-        } else {
-            None
-        };
-
-        if !color_bmp.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(color_bmp.0));
-        }
-        if !mask_bmp.0.is_null() {
-            let _ = DeleteObject(HGDIOBJ(mask_bmp.0));
-        }
-        result
-    }
+    Some(premultiplied(image))
 }
 
-fn extract_via_shell_item(parsing_name: &str, size_px: i32) -> Option<IconBitmap> {
+fn opaque_if_no_alpha(mut image: IconBitmap) -> IconBitmap {
+    if !has_alpha(&image) {
+        for p in image.bgra.chunks_exact_mut(4) {
+            p[3] = if p[..3] == [0; 3] { 0 } else { 255 };
+        }
+    }
+    image
+}
+
+fn shell_item_pixels(parsing_name: &str) -> Option<IconBitmap> {
+    let wide = to_wide(parsing_name);
+    let size = SIZE {
+        cx: ICON_PX,
+        cy: ICON_PX,
+    };
     // SAFETY: `wide` is NUL-terminated and outlives the parse call. `GetImage` gives a new bitmap
-    // that this function owns and deletes once, after `hbitmap_to_bgra` copied its pixels.
-    unsafe {
-        let wide = to_wide(parsing_name);
+    // that gets one owner, which deletes it.
+    let bitmap = unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None).ok()?;
-        let hbmp = factory
-            .GetImage(
-                SIZE {
-                    cx: size_px,
-                    cy: size_px,
-                },
-                SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
-            )
-            .ok()?;
-        let res = hbitmap_to_bgra(hbmp);
-        let _ = DeleteObject(HGDIOBJ(hbmp.0));
-        res
-    }
-}
-
-fn extract_from_resource(file: &Path, index: i32, size_px: u32) -> Option<IconBitmap> {
-    let wide = to_wide(&file.to_string_lossy());
-    if wide.len() > 260 {
-        return None;
-    }
-    let mut fixed = [0u16; 260];
-    fixed[..wide.len()].copy_from_slice(&wide);
-    let mut hicon = HICON::default();
-    let mut icon_id = 0u32;
-    // SAFETY: `fixed` is NUL-terminated, because `wide` ends with NUL and fits in it. The icon
-    // slice has one element, so Windows writes one `HICON` and one ID into the two locals.
-    let count = unsafe {
-        PrivateExtractIconsW(
-            &fixed,
-            index,
-            size_px as i32,
-            size_px as i32,
-            Some(std::slice::from_mut(&mut hicon)),
-            Some(&mut icon_id as *mut u32),
-            0,
+        Owned::new(
+            factory
+                .GetImage(size, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)
+                .ok()?,
         )
     };
-    if count > 0 && !hicon.0.is_null() {
-        let bmp = hicon_to_bgra(hicon);
-        // SAFETY: `PrivateExtractIconsW` created `hicon` for this function, and the pixels are
-        // already copied. Nothing else holds the handle.
-        unsafe {
-            let _ = DestroyIcon(hicon);
-        }
-        bmp
-    } else {
-        None
-    }
+    read_pixels(*bitmap)
+}
+
+fn extract_via_shell_item(parsing_name: &str) -> Option<IconBitmap> {
+    shell_item_pixels(parsing_name)
+        .map(opaque_if_no_alpha)
+        .map(premultiplied)
+}
+
+fn extract_from_resource(file: &Path, index: i32) -> Option<IconBitmap> {
+    let wide = to_wide(&file.to_string_lossy());
+    let mut name = [0u16; 260];
+    name.get_mut(..wide.len())?.copy_from_slice(&wide);
+    let mut icon = HICON::default();
+    // SAFETY: `name` is NUL-terminated, because `wide` ends with NUL and fits in it. The icon slice
+    // has one element, so Windows writes one `HICON`. The new icon gets one owner, which destroys
+    // it.
+    let icon = unsafe {
+        let icons = Some(std::slice::from_mut(&mut icon));
+        PrivateExtractIconsW(&name, index, ICON_PX, ICON_PX, icons, None, 0);
+        Owned::new(icon)
+    };
+    hicon_to_bgra(*icon)
 }
 
 fn extract_from_window(hwnd_val: isize) -> Option<IconBitmap> {
     let hwnd = HWND(hwnd_val as *mut c_void);
-    // SAFETY: `hwnd` is passed by value and checked by Windows. `res` is a local that is written
-    // only before `SendMessageTimeoutW` returns. The icons belong to the window or
-    // its class, and `hicon_to_bgra` checks and copies them without destroying them.
-    unsafe {
-        for kind in [ICON_BIG, ICON_SMALL2] {
-            let mut res = 0usize;
-            if SendMessageTimeoutW(
+    let window_icon = |kind: u32| {
+        let mut icon = 0usize;
+        // SAFETY: `hwnd` is passed by value and checked by Windows. `icon` is a local that is
+        // written only before `SendMessageTimeoutW` returns.
+        unsafe {
+            SendMessageTimeoutW(
                 hwnd,
                 WM_GETICON,
                 WPARAM(kind as usize),
                 LPARAM(96),
                 SMTO_ABORTIFHUNG,
                 120,
-                Some(&mut res),
-            )
-            .0 != 0
-                && res != 0
-                && let Some(bmp) = hicon_to_bgra(HICON(res as *mut c_void))
-            {
-                return Some(bmp);
-            }
+                Some(&mut icon),
+            );
         }
-        for idx in [GCLP_HICON, GCLP_HICONSM] {
-            let h = GetClassLongPtrW(hwnd, idx);
-            if h != 0
-                && let Some(bmp) = hicon_to_bgra(HICON(h as *mut c_void))
-            {
-                return Some(bmp);
-            }
-        }
-    }
-    None
+        hicon_to_bgra(HICON(icon as *mut c_void))
+    };
+    // SAFETY: `hwnd` is passed by value and checked by Windows, and the result is a plain value.
+    let class_icon = |index| hicon_to_bgra(HICON(unsafe { GetClassLongPtrW(hwnd, index) } as _));
+    window_icon(ICON_BIG)
+        .or_else(|| window_icon(ICON_SMALL2))
+        .or_else(|| class_icon(GCLP_HICON))
+        .or_else(|| class_icon(GCLP_HICONSM))
 }
 
 /// Checks whether the Windows Recycle Bin currently contains at least one item.
@@ -272,55 +209,34 @@ pub fn is_recycle_bin_full() -> bool {
     unsafe { SHQueryRecycleBinW(PCWSTR::null(), &mut info).is_ok() && info.i64NumItems > 0 }
 }
 
-/// Extracts an icon bitmap for an `IconSource` at `size_px` (typically 128).
-pub fn extract_icon(source: &IconSource, size_px: u32) -> Option<IconBitmap> {
+fn extract_icon(source: &IconSource) -> Option<IconBitmap> {
     match source {
-        IconSource::File(p) => extract_via_shell_item(&p.to_string_lossy(), size_px as i32)
-            .or_else(|| extract_from_resource(p, 0, size_px)),
-        IconSource::Resource { file, index } => extract_from_resource(file, *index, size_px)
-            .or_else(|| extract_via_shell_item(&file.to_string_lossy(), size_px as i32)),
+        IconSource::File(path) => shell_item_pixels(&path.to_string_lossy())
+            .filter(has_alpha)
+            .map(premultiplied)
+            .or_else(|| extract_from_resource(path, 0))
+            .or_else(|| extract_via_shell_item(&path.to_string_lossy())),
+        IconSource::Resource { file, index } => extract_from_resource(file, *index)
+            .or_else(|| extract_via_shell_item(&file.to_string_lossy())),
         IconSource::Packaged(aumid) => {
-            extract_via_shell_item(&format!("shell:AppsFolder\\{aumid}"), size_px as i32)
+            extract_via_shell_item(&format!("shell:AppsFolder\\{aumid}"))
         }
-        IconSource::Shell(name) => extract_via_shell_item(name, size_px as i32),
+        IconSource::Shell(name) => extract_via_shell_item(name),
         IconSource::Window(hwnd) => extract_from_window(*hwnd),
     }
 }
 
 /// Resolves the best `IconSource` for a dock `Place` given cached Recycle Bin fullness.
-pub fn place_icon_source_with_bin(place: Place, recycle_bin_full: bool) -> IconSource {
-    match place {
-        Place::Downloads => {
-            if let Some(p) = dirs_downloads() {
-                IconSource::File(p)
-            } else {
-                IconSource::Shell("shell:Downloads".into())
-            }
-        }
-        Place::RecycleBin => {
-            // Shell imageres.dll icons: -55 = empty bin, -54 = full bin on Windows 11.
-            if let Some(sys) = crate::system_file("imageres.dll").filter(|p| p.is_file()) {
-                IconSource::Resource {
-                    file: sys,
-                    index: if recycle_bin_full { -54 } else { -55 },
-                }
-            } else {
-                IconSource::Shell("shell:RecycleBinFolder".into())
-            }
-        }
+pub fn place_icon_source(place: Place, recycle_bin_full: bool) -> IconSource {
+    match (place, crate::system_file("imageres.dll")) {
+        (Place::Downloads, _) => IconSource::Shell("shell:Downloads".into()),
+        // Shell imageres.dll icons: -55 = empty bin, -54 = full bin on Windows 11.
+        (Place::RecycleBin, Some(file)) => IconSource::Resource {
+            file,
+            index: if recycle_bin_full { -54 } else { -55 },
+        },
+        (Place::RecycleBin, None) => IconSource::Shell("shell:RecycleBinFolder".into()),
     }
-}
-
-/// Resolves the best `IconSource` for a dock `Place` (queries Recycle Bin live).
-pub fn place_icon_source(place: Place) -> IconSource {
-    let full = matches!(place, Place::RecycleBin) && is_recycle_bin_full();
-    place_icon_source_with_bin(place, full)
-}
-
-pub fn dirs_downloads() -> Option<std::path::PathBuf> {
-    let profile = std::env::var_os("USERPROFILE")?;
-    let p = std::path::PathBuf::from(profile).join("Downloads");
-    p.is_dir().then_some(p)
 }
 
 /// Simple in-memory icon cache keyed by `IconSource`.
@@ -335,23 +251,35 @@ impl IconCache {
         primary: &IconSource,
         fallback: Option<&IconSource>,
     ) -> Option<&IconBitmap> {
-        if !self.entries.contains_key(primary) {
-            let loaded =
-                extract_icon(primary, 128).or_else(|| fallback.and_then(|f| extract_icon(f, 128)));
-            self.entries.insert(primary.clone(), loaded);
-        }
-        self.entries.get(primary).and_then(|o| o.as_ref())
+        self.entries
+            .entry(primary.clone())
+            .or_insert_with(|| extract_icon(primary).or_else(|| extract_icon(fallback?)))
+            .as_ref()
     }
 
     pub fn get(&self, primary: &IconSource) -> Option<&IconBitmap> {
-        self.entries.get(primary).and_then(|o| o.as_ref())
-    }
-
-    pub fn invalidate(&mut self, source: &IconSource) {
-        self.entries.remove(source);
+        self.entries.get(primary)?.as_ref()
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
     }
+}
+
+#[test]
+fn icon_without_alpha_keeps_its_black_pixels() {
+    use windows::Win32::UI::WindowsAndMessaging::CreateIcon;
+
+    let mut mask = [0u8; 16 * 16 / 8];
+    mask[0] = 0b1000_0000;
+    let mut colors = [0u8; 16 * 16 * 4];
+    colors[4..8].copy_from_slice(&[0, 0, 255, 0]);
+    // SAFETY: `mask` and `colors` hold 16 x 16 pixels at 1 and 32 bits. The new icon gets one
+    // owner, which destroys it.
+    let icon = unsafe {
+        let icon = CreateIcon(None, 16, 16, 1, 32, mask.as_ptr(), colors.as_ptr());
+        windows::core::Owned::new(icon.unwrap())
+    };
+    let image = hicon_to_bgra(*icon).unwrap();
+    assert_eq!(image.bgra[..12], [0, 0, 0, 0, 0, 0, 255, 255, 0, 0, 0, 255]);
 }

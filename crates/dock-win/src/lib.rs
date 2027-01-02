@@ -15,8 +15,13 @@ pub mod windows_enum;
 use std::ffi::OsStr;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
+use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
+use windows::core::PCWSTR;
 
 /// Keep a single STA alive for the calling thread's shell and audio objects.
 pub fn initialize_com() -> windows::core::Result<impl Drop> {
@@ -53,6 +58,56 @@ fn explorer_path() -> Option<PathBuf> {
 
 fn system_file(name: &str) -> Option<PathBuf> {
     windows_file(GetSystemDirectoryW, name)
+}
+
+fn registry_dword(subkey: PCWSTR, value: PCWSTR) -> Option<u32> {
+    let mut data = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    // SAFETY: `data` is 4 bytes and `size` says 4, so Windows cannot write past it. Every caller
+    // passes static strings.
+    unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey,
+            value,
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut data).cast()),
+            Some(&mut size),
+        )
+    }
+    .is_ok()
+    .then_some(data)
+}
+
+pub const fn lparam_point(lparam: LPARAM) -> (i32, i32) {
+    (lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32)
+}
+
+pub fn track_mouse_leave(hwnd: HWND) {
+    let mut event = TRACKMOUSEEVENT {
+        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: `event` is a live local with its true `cbSize`. Windows checks the window handle.
+    unsafe {
+        let _ = TrackMouseEvent(&mut event);
+    }
+}
+
+pub fn set_window_attribute(hwnd: HWND, attribute: DWMWINDOWATTRIBUTE, value: i32) {
+    // SAFETY: `value` is a live parameter that is passed with its true size. Every attribute that
+    // the callers set takes 4 bytes, and Windows checks the window handle.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            attribute,
+            (&raw const value).cast(),
+            size_of::<i32>() as u32,
+        );
+    }
 }
 
 pub fn to_wide(s: &str) -> Vec<u16> {

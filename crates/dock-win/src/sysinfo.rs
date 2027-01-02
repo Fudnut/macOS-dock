@@ -2,21 +2,19 @@
 //! local clock/date formatting, and Start-with-Windows registry entry.
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_UNSUPPORTED_TYPE, SYSTEMTIME,
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, SYSTEMTIME,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator, eMultimedia, eRender};
 use windows::Win32::Networking::NetworkListManager::{INetworkListManager, NetworkListManager};
 use windows::Win32::System::Com::{CLSCTX_ALL, CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
-    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegDeleteValueW, RegGetValueW, RegOpenKeyExW,
-    RegSetValueExW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
-use crate::to_wide;
+use crate::{from_wide_slice, registry_dword, to_wide};
 
 /// Live snapshot of system indicators rendered in the dock's right island / status block.
 #[derive(Clone, Debug, PartialEq)]
@@ -43,31 +41,12 @@ impl Default for SystemStatus {
 }
 
 /// Reads Windows 11's `SystemUsesLightTheme` registry setting.
-pub fn is_system_light_theme() -> bool {
-    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
-    let value = to_wide("SystemUsesLightTheme");
-    let mut data: u32 = 0;
-    let mut size: u32 = size_of::<u32>() as u32;
-    let mut kind = REG_VALUE_TYPE(REG_DWORD.0);
-    // SAFETY: `data` is 4 bytes and `size` says 4, so Windows cannot write past it. `subkey` and
-    // `value` are NUL-terminated and live until the function returns.
-    unsafe {
-        if RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            PCWSTR(value.as_ptr()),
-            RRF_RT_REG_DWORD,
-            Some(&mut kind),
-            Some((&raw mut data).cast()),
-            Some(&mut size),
-        )
-        .is_ok()
-        {
-            data != 0
-        } else {
-            false
-        }
-    }
+fn is_system_light_theme() -> bool {
+    registry_dword(
+        w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"),
+        w!("SystemUsesLightTheme"),
+    )
+    .is_some_and(|light| light != 0)
 }
 
 fn default_audio_volume() -> Option<IAudioEndpointVolume> {
@@ -84,7 +63,7 @@ fn default_audio_volume() -> Option<IAudioEndpointVolume> {
 }
 
 /// Reads current master audio volume (`0..=100`) and mute state via Windows Core Audio.
-pub fn read_audio_status() -> (u8, bool) {
+fn read_audio_status() -> (u8, bool) {
     let Some(vol) = default_audio_volume() else {
         return (50, false);
     };
@@ -92,7 +71,7 @@ pub fn read_audio_status() -> (u8, bool) {
     // getters return their result by value through the wrapper.
     unsafe {
         let scalar = vol.GetMasterVolumeLevelScalar().unwrap_or(0.5);
-        let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let muted = vol.GetMute().is_ok_and(|b| b.as_bool());
         ((scalar.clamp(0.0, 1.0) * 100.0).round() as u8, muted)
     }
 }
@@ -122,13 +101,13 @@ pub fn toggle_audio_mute() {
     // SAFETY: `vol` is a live endpoint interface that this function got on this thread. The null
     // event context of `SetMute` is optional.
     unsafe {
-        let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+        let muted = vol.GetMute().is_ok_and(|b| b.as_bool());
         let _ = vol.SetMute(!muted, std::ptr::null());
     }
 }
 
 /// Queries Windows Network List Manager for internet/network connectivity.
-pub fn is_network_online() -> bool {
+fn is_network_online() -> bool {
     // SAFETY: The class ID is a static constant, and `nlm` owns the returned reference until the
     // end of this block.
     unsafe {
@@ -193,8 +172,8 @@ pub fn read_system_status(clock_24h: bool) -> SystemStatus {
     }
 }
 
-const RUN_SUBKEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
-const RUN_VALUE_NAME: &str = "macOS-dock";
+const RUN_SUBKEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_VALUE: PCWSTR = w!("macOS-dock");
 
 fn startup_matches(value: &str, path: &str) -> bool {
     value.eq_ignore_ascii_case(path) || value.eq_ignore_ascii_case(&format!("\"{path}\""))
@@ -217,75 +196,44 @@ fn startup_cleanup_only_matches_our_executable() {
 pub fn set_start_with_windows(enable: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let path = exe.to_str().ok_or("Invalid startup executable path")?;
-    let wide = to_wide(&format!("\"{path}\""));
-    let subkey = to_wide(RUN_SUBKEY);
-    let val_name = to_wide(RUN_VALUE_NAME);
-    // SAFETY: `bytes` covers exactly the initialized units of `wide`, and `u8` has no alignment
-    // need. `size` is the byte length of `buf`. The strings live until the function returns. `hkey`
-    // is used only after a successful open and closed once.
+    let command = to_wide(&format!("\"{path}\""));
+    let mut size = size_of_val(&command[..]) as u32;
+    // SAFETY: `size` is the byte length of `command`, and of `current`, which has the same number
+    // of units. The key and value names are static strings.
     unsafe {
-        let mut hkey = windows::Win32::System::Registry::HKEY::default();
-        let access = if enable {
-            KEY_SET_VALUE
-        } else {
-            KEY_QUERY_VALUE | KEY_SET_VALUE
-        };
-        let opened = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            access,
-            &mut hkey,
-        );
-        if !enable && opened == ERROR_FILE_NOT_FOUND {
-            return Ok(());
-        }
-        opened.ok().map_err(|e| format!("open Run key: {e}"))?;
-
-        let result = if enable {
-            let bytes = std::slice::from_raw_parts(
-                wide.as_ptr().cast::<u8>(),
-                wide.len() * size_of::<u16>(),
-            );
-            RegSetValueExW(
-                hkey,
-                PCWSTR(val_name.as_ptr()),
-                Some(0),
-                REG_SZ,
-                Some(bytes),
+        if enable {
+            let data = Some(command.as_ptr().cast());
+            return RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                RUN_VALUE,
+                REG_SZ.0,
+                data,
+                size,
             )
             .ok()
-            .map_err(|e| format!("set Run value: {e}"))
-        } else {
-            // A different installation may now own the shared Run value.
-            let mut buf = vec![0u16; wide.len()];
-            let mut size = (buf.len() * size_of::<u16>()) as u32;
-            let read = RegGetValueW(
-                hkey,
-                None,
-                PCWSTR(val_name.as_ptr()),
-                RRF_RT_REG_SZ,
-                None,
-                Some(buf.as_mut_ptr().cast()),
-                Some(&mut size),
-            );
-            if matches!(
-                read,
-                ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE
-            ) {
-                Ok(())
-            } else if read.is_err() {
-                Err(format!("read Run value: {read:?}"))
-            } else if startup_matches(&crate::from_wide_slice(&buf), path) {
-                RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()))
+            .map_err(|e| format!("set Run value: {e}"));
+        }
+        // A different installation may now own the shared Run value.
+        let mut current = vec![0u16; command.len()];
+        match RegGetValueW(
+            HKEY_CURRENT_USER,
+            RUN_SUBKEY,
+            RUN_VALUE,
+            RRF_RT_REG_SZ,
+            None,
+            Some(current.as_mut_ptr().cast()),
+            Some(&mut size),
+        ) {
+            ERROR_SUCCESS if startup_matches(&from_wide_slice(&current), path) => {
+                RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_SUBKEY, RUN_VALUE)
                     .ok()
                     .map_err(|e| format!("delete Run value: {e}"))
-            } else {
+            }
+            ERROR_SUCCESS | ERROR_FILE_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE => {
                 Ok(())
             }
-        };
-
-        let _ = RegCloseKey(hkey);
-        result
+            error => Err(format!("read Run value: {error:?}")),
+        }
     }
 }
