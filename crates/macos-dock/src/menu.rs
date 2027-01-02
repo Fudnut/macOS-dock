@@ -193,10 +193,10 @@ pub fn show_dock_menu(
     screen_y: i32,
 ) -> Option<DockMenuAction> {
     // SAFETY: The call takes no arguments. `track_menu` destroys the new menu, with its submenus,
-    // at the end of this function.
+    // at the end of this function. If a later creation fails, the early return only leaks the menus.
     let menu = unsafe { CreatePopupMenu().ok()? };
-    // SAFETY: The call takes no arguments. The new menu becomes a submenu of `menu` below, which
-    // then owns it.
+    // SAFETY: The call takes no arguments. If all menus are created, the new menu becomes a
+    // submenu of `menu` below, which then owns it.
     let edge_sub = unsafe { CreatePopupMenu().ok()? };
     // SAFETY: The call takes no arguments. `menu` owns the new menu after the "Dock Style" item is
     // added.

@@ -839,8 +839,9 @@ impl TrayOverflowPopup {
             }
         });
 
-        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`. `dark` is the `BOOL`
-        // that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed with its size.
+        // SAFETY: `new` created `self.hwnd`. If Windows closed the popup earlier, the calls only
+        // fail. `dark` is the `BOOL` that `DWMWA_USE_IMMERSIVE_DARK_MODE` requires, and it is passed
+        // with its size.
         unsafe {
             let dark = BOOL::from(!light_theme);
             let _ = DwmSetWindowAttribute(
@@ -876,8 +877,8 @@ impl TrayOverflowPopup {
                 st.last_hidden_at = Some(Instant::now());
             }
         });
-        // SAFETY: `self.hwnd` is the popup that this object owns until `drop`, and hiding it
-        // involves no pointer.
+        // SAFETY: `new` created `self.hwnd`, and hiding it involves no pointer. If Windows closed
+        // the popup earlier, the call only fails.
         unsafe {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
@@ -890,7 +891,8 @@ impl Drop for TrayOverflowPopup {
             *cell.borrow_mut() = None;
         });
         // SAFETY: `new` created `self.hwnd`. The raw handle makes the object `!Send`, so this is
-        // the thread that owns the window, and no method can use the handle after `drop`.
+        // the thread that owns the window, and no method can use the handle after `drop`. If Windows
+        // closed the popup earlier, the call only fails.
         unsafe {
             let _ = DestroyWindow(self.hwnd);
         }

@@ -123,8 +123,9 @@ pub fn hicon_to_bgra(hicon: HICON) -> Option<IconBitmap> {
     if hicon.0.is_null() {
         return None;
     }
-    // SAFETY: `GetIconInfo` fails for an invalid `hicon`. On success it gives two new bitmaps that
-    // this function owns, and each is deleted once after its last use.
+    // SAFETY: `GetIconInfo` fails for an invalid `hicon`. On success it gives a new mask bitmap
+    // and, for a color icon, a new color bitmap. This function owns them and deletes each one once
+    // after its last use.
     unsafe {
         let mut info = ICONINFO::default();
         if GetIconInfo(hicon, &mut info).is_err() {
@@ -227,8 +228,8 @@ fn extract_from_resource(file: &Path, index: i32, size_px: u32) -> Option<IconBi
 fn extract_from_window(hwnd_val: isize) -> Option<IconBitmap> {
     let hwnd = HWND(hwnd_val as *mut c_void);
     // SAFETY: `hwnd` is passed by value and checked by Windows. `res` is a local that is written
-    // only before `SendMessageTimeoutW` returns. The icons belong to the window, and
-    // `hicon_to_bgra` checks and copies them without destroying them.
+    // only before `SendMessageTimeoutW` returns. The icons belong to the window or
+    // its class, and `hicon_to_bgra` checks and copies them without destroying them.
     unsafe {
         for kind in [ICON_BIG, ICON_SMALL2] {
             let mut res = 0usize;
