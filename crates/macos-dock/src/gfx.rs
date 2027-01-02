@@ -146,71 +146,11 @@ impl GlassPill {
         tint_sprite.SetBrush(&compositor.CreateColorBrushWithColor(tint_color)?)?;
         glass.Children()?.InsertAtTop(&tint_sprite)?;
 
-        let sheen = compositor.CreateLinearGradientBrush()?;
-        let (s_start, s_end) = sheen_axis(edge);
-        sheen.SetStartPoint(s_start)?;
-        sheen.SetEndPoint(s_end)?;
-        let sheen_alpha = if light_theme { 86 } else { 42 };
-        let stops = sheen.ColorStops()?;
-        stops.Append(
-            &compositor
-                .CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, sheen_alpha))?,
-        )?;
-        stops.Append(
-            &compositor.CreateColorGradientStopWithOffsetAndColor(0.22, rgba(255, 255, 255, 0))?,
-        )?;
-        let sheen_sprite = compositor.CreateSpriteVisual()?;
-        sheen_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-        sheen_sprite.SetBrush(&sheen)?;
+        let sheen_sprite = new_sheen_sprite(compositor, light_theme, edge)?;
         glass.Children()?.InsertAtTop(&sheen_sprite)?;
 
         let (shimmer_brush, shimmer_start, shimmer_end) = if enable_shimmer {
-            let sweep_sprite = compositor.CreateSpriteVisual()?;
-            sweep_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
-            let brush = compositor.CreateLinearGradientBrush()?;
-            let (s0, e0, s1, e1) = shimmer_sweep(edge);
-            brush.SetStartPoint(s0)?;
-            brush.SetEndPoint(e0)?;
-            let peak = if light_theme { 34 } else { 20 };
-            let st = brush.ColorStops()?;
-            st.Append(
-                &compositor
-                    .CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, 0))?,
-            )?;
-            st.Append(
-                &compositor
-                    .CreateColorGradientStopWithOffsetAndColor(0.38, rgba(255, 255, 255, 0))?,
-            )?;
-            st.Append(
-                &compositor
-                    .CreateColorGradientStopWithOffsetAndColor(0.50, rgba(255, 255, 255, peak))?,
-            )?;
-            st.Append(
-                &compositor
-                    .CreateColorGradientStopWithOffsetAndColor(0.62, rgba(255, 255, 255, 0))?,
-            )?;
-            st.Append(
-                &compositor
-                    .CreateColorGradientStopWithOffsetAndColor(1.0, rgba(255, 255, 255, 0))?,
-            )?;
-            sweep_sprite.SetBrush(&brush)?;
-            glass.Children()?.InsertAtTop(&sweep_sprite)?;
-
-            let dur = TimeSpan {
-                Duration: 54_000_000,
-            };
-            let anim_s = compositor.CreateVector2KeyFrameAnimation()?;
-            anim_s.InsertKeyFrame(0.0, s0)?;
-            anim_s.InsertKeyFrame(1.0, s1)?;
-            anim_s.SetDuration(dur)?;
-            anim_s.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-
-            let anim_e = compositor.CreateVector2KeyFrameAnimation()?;
-            anim_e.InsertKeyFrame(0.0, e0)?;
-            anim_e.InsertKeyFrame(1.0, e1)?;
-            anim_e.SetDuration(dur)?;
-            anim_e.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
-
+            let (brush, anim_s, anim_e) = add_shimmer(compositor, &glass, light_theme, edge)?;
             (Some(brush), Some(anim_s), Some(anim_e))
         } else {
             (None, None, None)
@@ -218,53 +158,7 @@ impl GlassPill {
 
         root.Children()?.InsertAtTop(&glass)?;
 
-        let stroke = 1.25_f32;
-        let rim_brush = compositor.CreateLinearGradientBrush()?;
-        rim_brush.SetStartPoint(v2(0.0, 0.0))?;
-        rim_brush.SetEndPoint(v2(1.0, 1.0))?;
-        rim_brush.SetInterpolationSpace(CompositionColorSpace::RgbLinear)?;
-        let rim_alphas: [u8; 4] = if light_theme {
-            [170, 95, 70, 130]
-        } else {
-            [105, 48, 34, 72]
-        };
-        let rstops = rim_brush.ColorStops()?;
-        for (at, a) in [0.0, 0.35, 0.65, 1.0].into_iter().zip(rim_alphas) {
-            rstops.Append(
-                &compositor
-                    .CreateColorGradientStopWithOffsetAndColor(at, rgba(255, 255, 255, a))?,
-            )?;
-        }
-
-        let rim_geom = compositor.CreateRoundedRectangleGeometry()?;
-        rim_geom.SetOffset(v2(stroke * 0.5, stroke * 0.5))?;
-        rim_geom.SetCornerRadius(v2(
-            (radius - stroke * 0.5).max(0.0),
-            (radius - stroke * 0.5).max(0.0),
-        ))?;
-        let rim_shape = compositor.CreateSpriteShapeWithGeometry(&rim_geom)?;
-        rim_shape.SetStrokeBrush(&rim_brush)?;
-        rim_shape.SetStrokeThickness(stroke)?;
-
-        let bevel_inset = stroke + 0.75;
-        let bevel_geom = compositor.CreateRoundedRectangleGeometry()?;
-        bevel_geom.SetOffset(v2(bevel_inset, bevel_inset))?;
-        bevel_geom.SetCornerRadius(v2(
-            (radius - bevel_inset).max(0.0),
-            (radius - bevel_inset).max(0.0),
-        ))?;
-        let bevel_shape = compositor.CreateSpriteShapeWithGeometry(&bevel_geom)?;
-        let bevel_color = if light_theme {
-            rgba(0, 0, 0, 26)
-        } else {
-            rgba(0, 0, 0, 68)
-        };
-        bevel_shape.SetStrokeBrush(&compositor.CreateColorBrushWithColor(bevel_color)?)?;
-        bevel_shape.SetStrokeThickness(1.0)?;
-
-        let rim_visual = compositor.CreateShapeVisual()?;
-        rim_visual.Shapes()?.Append(&bevel_shape)?;
-        rim_visual.Shapes()?.Append(&rim_shape)?;
+        let (rim_visual, rim_geom, bevel_geom) = new_rim(compositor, light_theme, radius)?;
         root.Children()?.InsertAtTop(&rim_visual)?;
         root.SetIsVisible(false)?;
 
@@ -334,6 +228,149 @@ impl GlassPill {
     }
 }
 
+fn new_sheen_sprite(
+    compositor: &Compositor,
+    light_theme: bool,
+    edge: DockEdge,
+) -> Result<SpriteVisual> {
+    let sheen = compositor.CreateLinearGradientBrush()?;
+    let (s_start, s_end) = sheen_axis(edge);
+    sheen.SetStartPoint(s_start)?;
+    sheen.SetEndPoint(s_end)?;
+    let sheen_alpha = if light_theme { 86 } else { 42 };
+    let stops = sheen.ColorStops()?;
+    stops.Append(
+        &compositor
+            .CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, sheen_alpha))?,
+    )?;
+    stops.Append(
+        &compositor.CreateColorGradientStopWithOffsetAndColor(0.22, rgba(255, 255, 255, 0))?,
+    )?;
+    let sheen_sprite = compositor.CreateSpriteVisual()?;
+    sheen_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+    sheen_sprite.SetBrush(&sheen)?;
+    Ok(sheen_sprite)
+}
+
+fn add_shimmer(
+    compositor: &Compositor,
+    glass: &ContainerVisual,
+    light_theme: bool,
+    edge: DockEdge,
+) -> Result<(
+    CompositionLinearGradientBrush,
+    Vector2KeyFrameAnimation,
+    Vector2KeyFrameAnimation,
+)> {
+    let sweep_sprite = compositor.CreateSpriteVisual()?;
+    sweep_sprite.SetRelativeSizeAdjustment(v2(1.0, 1.0))?;
+    let brush = compositor.CreateLinearGradientBrush()?;
+    let (s0, e0, s1, e1) = shimmer_sweep(edge);
+    brush.SetStartPoint(s0)?;
+    brush.SetEndPoint(e0)?;
+    let peak = if light_theme { 34 } else { 20 };
+    let st = brush.ColorStops()?;
+    st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(0.0, rgba(255, 255, 255, 0))?)?;
+    st.Append(
+        &compositor.CreateColorGradientStopWithOffsetAndColor(0.38, rgba(255, 255, 255, 0))?,
+    )?;
+    st.Append(
+        &compositor.CreateColorGradientStopWithOffsetAndColor(0.50, rgba(255, 255, 255, peak))?,
+    )?;
+    st.Append(
+        &compositor.CreateColorGradientStopWithOffsetAndColor(0.62, rgba(255, 255, 255, 0))?,
+    )?;
+    st.Append(&compositor.CreateColorGradientStopWithOffsetAndColor(1.0, rgba(255, 255, 255, 0))?)?;
+    sweep_sprite.SetBrush(&brush)?;
+    glass.Children()?.InsertAtTop(&sweep_sprite)?;
+
+    let anim_s = sweep_animation(compositor, s0, s1)?;
+    let anim_e = sweep_animation(compositor, e0, e1)?;
+    Ok((brush, anim_s, anim_e))
+}
+
+fn sweep_animation(
+    compositor: &Compositor,
+    from: Vector2,
+    to: Vector2,
+) -> Result<Vector2KeyFrameAnimation> {
+    let dur = TimeSpan {
+        Duration: 54_000_000,
+    };
+    let anim = compositor.CreateVector2KeyFrameAnimation()?;
+    anim.InsertKeyFrame(0.0, from)?;
+    anim.InsertKeyFrame(1.0, to)?;
+    anim.SetDuration(dur)?;
+    anim.SetIterationBehavior(AnimationIterationBehavior::Forever)?;
+    Ok(anim)
+}
+
+fn new_rim_brush(
+    compositor: &Compositor,
+    light_theme: bool,
+) -> Result<CompositionLinearGradientBrush> {
+    let rim_brush = compositor.CreateLinearGradientBrush()?;
+    rim_brush.SetStartPoint(v2(0.0, 0.0))?;
+    rim_brush.SetEndPoint(v2(1.0, 1.0))?;
+    rim_brush.SetInterpolationSpace(CompositionColorSpace::RgbLinear)?;
+    let rim_alphas: [u8; 4] = if light_theme {
+        [170, 95, 70, 130]
+    } else {
+        [105, 48, 34, 72]
+    };
+    let rstops = rim_brush.ColorStops()?;
+    for (at, a) in [0.0, 0.35, 0.65, 1.0].into_iter().zip(rim_alphas) {
+        rstops.Append(
+            &compositor.CreateColorGradientStopWithOffsetAndColor(at, rgba(255, 255, 255, a))?,
+        )?;
+    }
+    Ok(rim_brush)
+}
+
+fn new_rim(
+    compositor: &Compositor,
+    light_theme: bool,
+    radius: f32,
+) -> Result<(
+    ShapeVisual,
+    CompositionRoundedRectangleGeometry,
+    CompositionRoundedRectangleGeometry,
+)> {
+    let stroke = 1.25_f32;
+    let rim_brush = new_rim_brush(compositor, light_theme)?;
+
+    let rim_geom = compositor.CreateRoundedRectangleGeometry()?;
+    rim_geom.SetOffset(v2(stroke * 0.5, stroke * 0.5))?;
+    rim_geom.SetCornerRadius(v2(
+        (radius - stroke * 0.5).max(0.0),
+        (radius - stroke * 0.5).max(0.0),
+    ))?;
+    let rim_shape = compositor.CreateSpriteShapeWithGeometry(&rim_geom)?;
+    rim_shape.SetStrokeBrush(&rim_brush)?;
+    rim_shape.SetStrokeThickness(stroke)?;
+
+    let bevel_inset = stroke + 0.75;
+    let bevel_geom = compositor.CreateRoundedRectangleGeometry()?;
+    bevel_geom.SetOffset(v2(bevel_inset, bevel_inset))?;
+    bevel_geom.SetCornerRadius(v2(
+        (radius - bevel_inset).max(0.0),
+        (radius - bevel_inset).max(0.0),
+    ))?;
+    let bevel_shape = compositor.CreateSpriteShapeWithGeometry(&bevel_geom)?;
+    let bevel_color = if light_theme {
+        rgba(0, 0, 0, 26)
+    } else {
+        rgba(0, 0, 0, 68)
+    };
+    bevel_shape.SetStrokeBrush(&compositor.CreateColorBrushWithColor(bevel_color)?)?;
+    bevel_shape.SetStrokeThickness(1.0)?;
+
+    let rim_visual = compositor.CreateShapeVisual()?;
+    rim_visual.Shapes()?.Append(&bevel_shape)?;
+    rim_visual.Shapes()?.Append(&rim_shape)?;
+    Ok((rim_visual, rim_geom, bevel_geom))
+}
+
 /// Pooled GPU visual for one dock slot (icon sprite + running indicator dot).
 struct SlotVisual {
     icon: SpriteVisual,
@@ -372,6 +409,20 @@ impl SlotVisual {
         if self.dot_visible {
             self.dot.SetIsVisible(false)?;
             self.dot_visible = false;
+        }
+        Ok(())
+    }
+
+    fn show_dot(&mut self, dr: RectF, brush: &CompositionColorBrush) -> Result<()> {
+        self.dot.SetBrush(brush)?;
+        self.dot.SetOffset(v3(dr.x, dr.y, 0.0))?;
+        self.dot.SetSize(v2(dr.w, dr.h))?;
+        let cr = dr.w.min(dr.h) * 0.5;
+        self.dot_clip.SetSize(v2(dr.w, dr.h))?;
+        self.dot_clip.SetCornerRadius(v2(cr, cr))?;
+        if !self.dot_visible {
+            self.dot.SetIsVisible(true)?;
+            self.dot_visible = true;
         }
         Ok(())
     }
@@ -892,96 +943,13 @@ impl DockRenderer {
         )?;
         let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
         let mut offset = POINT::default();
-        let s = f.scale;
-        let ink = if f.light_theme {
-            d2d_rgba(0.07, 0.08, 0.10, 0.92)
-        } else {
-            d2d_rgba(0.96, 0.97, 0.99, 0.94)
-        };
-        let ink_muted = if f.light_theme {
-            d2d_rgba(0.12, 0.14, 0.18, 0.62)
-        } else {
-            d2d_rgba(0.85, 0.88, 0.94, 0.66)
-        };
-        let hover_fill = if f.light_theme {
-            d2d_rgba(0.0, 0.0, 0.0, 0.10)
-        } else {
-            d2d_rgba(1.0, 1.0, 1.0, 0.16)
-        };
 
         unsafe {
             let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
             dc.SetDpi(96.0, 96.0);
             dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
             dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
-            let res = (|| -> Result<()> {
-                let ink_b = dc.CreateSolidColorBrush(&ink, None)?;
-                let muted_b = dc.CreateSolidColorBrush(&ink_muted, None)?;
-                let hov_b = dc.CreateSolidColorBrush(&hover_fill, None)?;
-
-                for (i, (rc, entry)) in f.tray_icons.iter().enumerate() {
-                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
-                    if right_hover == Some(HitTarget::TrayIcon(i)) {
-                        draw_round_rect(&dc, loc, 6.0 * s, &hov_b);
-                    }
-                    if let Some(bmp) = &entry.icon {
-                        let pad = 3.0 * s;
-                        let dest = D2D_RECT_F {
-                            left: loc.x + pad,
-                            top: loc.y + pad,
-                            right: loc.right() - pad,
-                            bottom: loc.bottom() - pad,
-                        };
-                        draw_bitmap(&dc, bmp, dest, 1.0)?;
-                    }
-                }
-                if let Some(rc) = f.tray_overflow_btn {
-                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
-                    if right_hover == Some(HitTarget::TrayOverflow) {
-                        draw_round_rect(&dc, loc, 6.0 * s, &hov_b);
-                    }
-                    draw_chevron_glyph(&dc, loc, f.edge, s, &ink_b);
-                }
-                if let Some(rc) = f.volume_btn {
-                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
-                    if right_hover == Some(HitTarget::Volume) {
-                        draw_round_rect(&dc, loc, 7.0 * s, &hov_b);
-                    }
-                    draw_volume_glyph(&dc, loc, f.status.volume_percent, f.status.muted, s, &ink_b);
-                }
-                if let Some(rc) = f.network_btn {
-                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
-                    if right_hover == Some(HitTarget::Network) {
-                        draw_round_rect(&dc, loc, 7.0 * s, &hov_b);
-                    }
-                    draw_network_glyph(&dc, loc, f.status.online, s, &ink_b, &muted_b);
-                }
-                if let Some(rc) = f.clock_rect {
-                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
-                    if right_hover == Some(HitTarget::Clock) {
-                        draw_round_rect(&dc, loc, 8.0 * s, &hov_b);
-                    }
-                    draw_clock(
-                        &dc,
-                        &self.dwrite,
-                        loc,
-                        &f.status.time_text,
-                        &f.status.date_text,
-                        f.edge.is_vertical(),
-                        s,
-                        &ink_b,
-                        &muted_b,
-                    )?;
-                }
-                if let Some(rc) = f.settings_btn {
-                    let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
-                    if right_hover == Some(HitTarget::Settings) {
-                        draw_round_rect(&dc, loc, 7.0 * s, &hov_b);
-                    }
-                    draw_gear_glyph(&dc, loc, s, &muted_b);
-                }
-                Ok(())
-            })();
+            let res = draw_right_controls(&dc, &self.dwrite, f, rb, right_hover);
             let end_r = interop.EndDraw();
             res?;
             end_r?;
@@ -1008,97 +976,13 @@ impl DockRenderer {
             text.to_string()
         };
         let key = CaptionCacheKey {
-            text: display.clone(),
+            text: display,
             light: f.light_theme,
             scale_pct: (s * 100.0).round() as u32,
         };
 
         if self.caption_key.as_ref() != Some(&key) {
-            let wtext: Vec<u16> = display.encode_utf16().collect();
-            let fmt = create_text_format(&self.dwrite, 12.0 * s, true)?;
-            let layout = unsafe {
-                self.dwrite
-                    .CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)?
-            };
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            unsafe { layout.GetMetrics(&mut metrics)? };
-
-            let pad_x = 12.0 * s;
-            let cap_w = (metrics.widthIncludingTrailingWhitespace + pad_x * 2.0)
-                .max(44.0 * s)
-                .ceil();
-            let cap_h = (26.0 * s).ceil();
-
-            let surface = self.graphics.CreateDrawingSurface(
-                Size {
-                    Width: cap_w,
-                    Height: cap_h,
-                },
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                DirectXAlphaMode::Premultiplied,
-            )?;
-            let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
-            let mut offset = POINT::default();
-
-            let bg_col = if f.light_theme {
-                d2d_rgba(0.97, 0.98, 1.0, 0.95)
-            } else {
-                d2d_rgba(0.11, 0.12, 0.15, 0.93)
-            };
-            let rim_col = if f.light_theme {
-                d2d_rgba(0.0, 0.0, 0.0, 0.14)
-            } else {
-                d2d_rgba(1.0, 1.0, 1.0, 0.24)
-            };
-            let txt_col = if f.light_theme {
-                d2d_rgba(0.07, 0.08, 0.10, 0.96)
-            } else {
-                d2d_rgba(0.97, 0.98, 1.0, 0.98)
-            };
-
-            unsafe {
-                let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
-                dc.SetDpi(96.0, 96.0);
-                dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
-                dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
-                let res = (|| -> Result<()> {
-                    let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
-                    let rim = dc.CreateSolidColorBrush(&rim_col, None)?;
-                    let txt = dc.CreateSolidColorBrush(&txt_col, None)?;
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: 0.5,
-                            top: 0.5,
-                            right: cap_w - 0.5,
-                            bottom: cap_h - 0.5,
-                        },
-                        radiusX: (cap_h - 1.0) * 0.5,
-                        radiusY: (cap_h - 1.0) * 0.5,
-                    };
-                    dc.FillRoundedRectangle(&rr, &bg);
-                    dc.DrawRoundedRectangle(&rr, &rim, 1.0, None);
-                    dc.DrawText(
-                        &wtext,
-                        &fmt,
-                        &rr.rect,
-                        &txt,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                    Ok(())
-                })();
-                let end_r = interop.EndDraw();
-                res?;
-                end_r?;
-            }
-
-            let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
-            brush.SetStretch(CompositionStretch::None)?;
-            self.caption_visual.SetBrush(&brush)?;
-            self.caption_visual.SetSize(v2(cap_w, cap_h))?;
-            self.caption_surface = Some(surface);
-            self.caption_size = (cap_w, cap_h);
-            self.caption_key = Some(key);
+            self.redraw_caption(f, key)?;
         }
 
         let (cap_w, cap_h) = self.caption_size;
@@ -1120,21 +1004,57 @@ impl DockRenderer {
         Ok(())
     }
 
-    /// Updates the entire GPU compositor visual tree in < 0.2 ms (zero pixel redraws while magnifying!).
-    pub fn render(&mut self, f: &FrameDraw<'_>) -> Result<()> {
+    fn redraw_caption(&mut self, f: &FrameDraw<'_>, key: CaptionCacheKey) -> Result<()> {
         let s = f.scale;
-        let rad_px = f.corner_radius * s;
-        self.rebuild_glass_if_needed(f.light_theme, f.edge, rad_px, f.shimmer)?;
+        let wtext: Vec<u16> = key.text.encode_utf16().collect();
+        let fmt = create_text_format(&self.dwrite, 12.0 * s, true)?;
+        let layout = unsafe {
+            self.dwrite
+                .CreateTextLayout(&wtext, &fmt, 260.0 * s, 32.0 * s)?
+        };
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut metrics)? };
 
-        // 1. Update glass pills (pure GPU transform/clip updates).
-        self.left_glass
-            .update(f.left_pill, rad_px, f.visible && f.shimmer)?;
-        self.middle_glass
-            .update(Some(f.middle_pill), rad_px, f.visible && f.shimmer)?;
-        self.right_glass
-            .update(f.right_pill, rad_px, f.visible && f.shimmer)?;
+        let pad_x = 12.0 * s;
+        let cap_w = (metrics.widthIncludingTrailingWhitespace + pad_x * 2.0)
+            .max(44.0 * s)
+            .ceil();
+        let cap_h = (26.0 * s).ceil();
 
-        // 2. Update unified section dividers.
+        let surface = self.graphics.CreateDrawingSurface(
+            Size {
+                Width: cap_w,
+                Height: cap_h,
+            },
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            DirectXAlphaMode::Premultiplied,
+        )?;
+        let interop: ICompositionDrawingSurfaceInterop = surface.cast()?;
+        let mut offset = POINT::default();
+
+        unsafe {
+            let dc: ID2D1DeviceContext = interop.BeginDraw(None, &mut offset)?;
+            dc.SetDpi(96.0, 96.0);
+            dc.SetTransform(&Matrix3x2::translation(offset.x as f32, offset.y as f32));
+            dc.Clear(Some(&d2d_rgba(0.0, 0.0, 0.0, 0.0)));
+            let res = draw_caption_pill(&dc, f.light_theme, &wtext, &fmt, (cap_w, cap_h));
+            let end_r = interop.EndDraw();
+            res?;
+            end_r?;
+        }
+
+        let brush = self.compositor.CreateSurfaceBrushWithSurface(&surface)?;
+        brush.SetStretch(CompositionStretch::None)?;
+        self.caption_visual.SetBrush(&brush)?;
+        self.caption_visual.SetSize(v2(cap_w, cap_h))?;
+        self.caption_surface = Some(surface);
+        self.caption_size = (cap_w, cap_h);
+        self.caption_key = Some(key);
+        Ok(())
+    }
+
+    fn update_section_dividers(&self, f: &FrameDraw<'_>) -> Result<()> {
+        let s = f.scale;
         let div_brush = if f.light_theme {
             &self.div_light
         } else {
@@ -1163,6 +1083,117 @@ impl DockRenderer {
             self.div_left.SetIsVisible(false)?;
             self.div_right.SetIsVisible(false)?;
         }
+        Ok(())
+    }
+
+    fn update_separator_slot(
+        &mut self,
+        f: &FrameDraw<'_>,
+        idx: usize,
+        r: RectF,
+        sep_brush: &CompositionColorBrush,
+    ) -> Result<()> {
+        let s = f.scale;
+        let sr = if f.edge.is_vertical() {
+            RectF::new(
+                r.x + r.w * 0.16,
+                r.center_y() - 0.75 * s,
+                (r.w * 0.68).max(2.0),
+                1.5 * s,
+            )
+        } else {
+            RectF::new(
+                r.center_x() - 0.75 * s,
+                r.y + r.h * 0.16,
+                1.5 * s,
+                (r.h * 0.68).max(2.0),
+            )
+        };
+        let sv = &mut self.slot_pool[idx];
+        if sv.bound_key.as_deref() != Some("__sep__") {
+            sv.icon.SetBrush(sep_brush)?;
+            sv.bound_key = Some("__sep__".into());
+        }
+        sv.icon.SetOffset(v3(sr.x, sr.y, 0.0))?;
+        sv.icon.SetSize(v2(sr.w, sr.h))?;
+        sv.icon.SetOpacity(1.0)?;
+        if !sv.visible {
+            sv.icon.SetIsVisible(true)?;
+            sv.visible = true;
+        }
+        if sv.dot_visible {
+            sv.dot.SetIsVisible(false)?;
+            sv.dot_visible = false;
+        }
+        Ok(())
+    }
+
+    fn update_icon_slot(
+        &mut self,
+        f: &FrameDraw<'_>,
+        idx: usize,
+        r: RectF,
+        is_dragged: bool,
+        dot_active: &CompositionColorBrush,
+        dot_run: &CompositionColorBrush,
+    ) -> Result<()> {
+        let s = f.scale;
+        let item = &f.items[idx];
+        let key_str = format!("{:?}|{}", f.item_keys[idx], item.label());
+        let needs_brush = self.slot_pool[idx].bound_key.as_deref() != Some(&key_str);
+        if needs_brush {
+            let bmp = f.item_bitmaps.get(idx).and_then(|o| *o);
+            let brush = self.get_or_create_icon_brush(&key_str, bmp, item.label())?;
+            let sv = &mut self.slot_pool[idx];
+            sv.icon.SetBrush(&brush)?;
+            sv.bound_key = Some(key_str);
+        }
+        let sv = &mut self.slot_pool[idx];
+        sv.icon.SetOffset(v3(r.x, r.y, 0.0))?;
+        sv.icon.SetSize(v2(r.w.max(1.0), r.h.max(1.0)))?;
+        sv.icon.SetOpacity(if is_dragged { 0.85 } else { 1.0 })?;
+        if !sv.visible {
+            sv.icon.SetIsVisible(true)?;
+            sv.visible = true;
+        }
+
+        // Running app indicator dot
+        if let DockItem::App(app) = item
+            && app.is_running()
+            && !is_dragged
+        {
+            let dr = running_dot_rect(r, f.middle_pill, f.edge, app.is_foreground, s);
+            sv.show_dot(
+                dr,
+                if app.is_foreground {
+                    dot_active
+                } else {
+                    dot_run
+                },
+            )?;
+        } else if sv.dot_visible {
+            sv.dot.SetIsVisible(false)?;
+            sv.dot_visible = false;
+        }
+        Ok(())
+    }
+
+    /// Updates the entire GPU compositor visual tree in < 0.2 ms (zero pixel redraws while magnifying!).
+    pub fn render(&mut self, f: &FrameDraw<'_>) -> Result<()> {
+        let s = f.scale;
+        let rad_px = f.corner_radius * s;
+        self.rebuild_glass_if_needed(f.light_theme, f.edge, rad_px, f.shimmer)?;
+
+        // 1. Update glass pills (pure GPU transform/clip updates).
+        self.left_glass
+            .update(f.left_pill, rad_px, f.visible && f.shimmer)?;
+        self.middle_glass
+            .update(Some(f.middle_pill), rad_px, f.visible && f.shimmer)?;
+        self.right_glass
+            .update(f.right_pill, rad_px, f.visible && f.shimmer)?;
+
+        // 2. Update unified section dividers.
+        self.update_section_dividers(f)?;
 
         // 3. Update localized Left & Right panels (only redraws if state/hover/clock changed!).
         self.update_left_panel(f)?;
@@ -1212,82 +1243,9 @@ impl DockRenderer {
             let is_dragged = f.dragging_slot.is_some_and(|(di, _, _)| di == idx);
 
             match item {
-                DockItem::Separator => {
-                    let sr = if f.edge.is_vertical() {
-                        RectF::new(
-                            r.x + r.w * 0.16,
-                            r.center_y() - 0.75 * s,
-                            (r.w * 0.68).max(2.0),
-                            1.5 * s,
-                        )
-                    } else {
-                        RectF::new(
-                            r.center_x() - 0.75 * s,
-                            r.y + r.h * 0.16,
-                            1.5 * s,
-                            (r.h * 0.68).max(2.0),
-                        )
-                    };
-                    let sv = &mut self.slot_pool[idx];
-                    if sv.bound_key.as_deref() != Some("__sep__") {
-                        sv.icon.SetBrush(&sep_brush)?;
-                        sv.bound_key = Some("__sep__".into());
-                    }
-                    sv.icon.SetOffset(v3(sr.x, sr.y, 0.0))?;
-                    sv.icon.SetSize(v2(sr.w, sr.h))?;
-                    sv.icon.SetOpacity(1.0)?;
-                    if !sv.visible {
-                        sv.icon.SetIsVisible(true)?;
-                        sv.visible = true;
-                    }
-                    if sv.dot_visible {
-                        sv.dot.SetIsVisible(false)?;
-                        sv.dot_visible = false;
-                    }
-                }
+                DockItem::Separator => self.update_separator_slot(f, idx, r, &sep_brush)?,
                 DockItem::App(_) | DockItem::Place(_) => {
-                    let key_str = format!("{:?}|{}", f.item_keys[idx], item.label());
-                    let needs_brush = self.slot_pool[idx].bound_key.as_deref() != Some(&key_str);
-                    if needs_brush {
-                        let bmp = f.item_bitmaps.get(idx).and_then(|o| *o);
-                        let brush = self.get_or_create_icon_brush(&key_str, bmp, item.label())?;
-                        let sv = &mut self.slot_pool[idx];
-                        sv.icon.SetBrush(&brush)?;
-                        sv.bound_key = Some(key_str);
-                    }
-                    let sv = &mut self.slot_pool[idx];
-                    sv.icon.SetOffset(v3(r.x, r.y, 0.0))?;
-                    sv.icon.SetSize(v2(r.w.max(1.0), r.h.max(1.0)))?;
-                    sv.icon.SetOpacity(if is_dragged { 0.85 } else { 1.0 })?;
-                    if !sv.visible {
-                        sv.icon.SetIsVisible(true)?;
-                        sv.visible = true;
-                    }
-
-                    // Running app indicator dot
-                    if let DockItem::App(app) = item
-                        && app.is_running()
-                        && !is_dragged
-                    {
-                        let dr = running_dot_rect(r, f.middle_pill, f.edge, app.is_foreground, s);
-                        sv.dot.SetBrush(if app.is_foreground {
-                            &dot_active
-                        } else {
-                            &dot_run
-                        })?;
-                        sv.dot.SetOffset(v3(dr.x, dr.y, 0.0))?;
-                        sv.dot.SetSize(v2(dr.w, dr.h))?;
-                        let cr = dr.w.min(dr.h) * 0.5;
-                        sv.dot_clip.SetSize(v2(dr.w, dr.h))?;
-                        sv.dot_clip.SetCornerRadius(v2(cr, cr))?;
-                        if !sv.dot_visible {
-                            sv.dot.SetIsVisible(true)?;
-                            sv.dot_visible = true;
-                        }
-                    } else if sv.dot_visible {
-                        sv.dot.SetIsVisible(false)?;
-                        sv.dot_visible = false;
-                    }
+                    self.update_icon_slot(f, idx, r, is_dragged, &dot_active, &dot_run)?;
                 }
             }
         }
@@ -1395,6 +1353,172 @@ fn create_d3d11_device() -> Result<ID3D11Device> {
         }
     }
     anyhow::bail!("Could not initialize Direct3D 11 device")
+}
+
+fn draw_right_controls(
+    dc: &ID2D1DeviceContext,
+    dwrite: &IDWriteFactory,
+    f: &FrameDraw<'_>,
+    rb: RectF,
+    right_hover: Option<HitTarget>,
+) -> Result<()> {
+    let s = f.scale;
+    let [ink_b, muted_b, hov_b] = right_panel_brushes(dc, f.light_theme)?;
+    draw_tray_icons(dc, f.tray_icons, rb, right_hover, s, &hov_b)?;
+    unsafe {
+        if let Some(rc) = f.tray_overflow_btn {
+            let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+            if right_hover == Some(HitTarget::TrayOverflow) {
+                draw_round_rect(dc, loc, 6.0 * s, &hov_b);
+            }
+            draw_chevron_glyph(dc, loc, f.edge, s, &ink_b);
+        }
+        if let Some(rc) = f.volume_btn {
+            let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+            if right_hover == Some(HitTarget::Volume) {
+                draw_round_rect(dc, loc, 7.0 * s, &hov_b);
+            }
+            draw_volume_glyph(dc, loc, f.status.volume_percent, f.status.muted, s, &ink_b);
+        }
+        if let Some(rc) = f.network_btn {
+            let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+            if right_hover == Some(HitTarget::Network) {
+                draw_round_rect(dc, loc, 7.0 * s, &hov_b);
+            }
+            draw_network_glyph(dc, loc, f.status.online, s, &ink_b, &muted_b);
+        }
+        if let Some(rc) = f.clock_rect {
+            let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+            if right_hover == Some(HitTarget::Clock) {
+                draw_round_rect(dc, loc, 8.0 * s, &hov_b);
+            }
+            draw_clock(
+                dc,
+                dwrite,
+                loc,
+                &f.status.time_text,
+                &f.status.date_text,
+                f.edge.is_vertical(),
+                s,
+                &ink_b,
+                &muted_b,
+            )?;
+        }
+        if let Some(rc) = f.settings_btn {
+            let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+            if right_hover == Some(HitTarget::Settings) {
+                draw_round_rect(dc, loc, 7.0 * s, &hov_b);
+            }
+            draw_gear_glyph(dc, loc, s, &muted_b);
+        }
+    }
+    Ok(())
+}
+
+fn right_panel_brushes(
+    dc: &ID2D1DeviceContext,
+    light_theme: bool,
+) -> Result<[windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush; 3]> {
+    let ink = if light_theme {
+        d2d_rgba(0.07, 0.08, 0.10, 0.92)
+    } else {
+        d2d_rgba(0.96, 0.97, 0.99, 0.94)
+    };
+    let ink_muted = if light_theme {
+        d2d_rgba(0.12, 0.14, 0.18, 0.62)
+    } else {
+        d2d_rgba(0.85, 0.88, 0.94, 0.66)
+    };
+    let hover_fill = if light_theme {
+        d2d_rgba(0.0, 0.0, 0.0, 0.10)
+    } else {
+        d2d_rgba(1.0, 1.0, 1.0, 0.16)
+    };
+    unsafe {
+        let ink_b = dc.CreateSolidColorBrush(&ink, None)?;
+        let muted_b = dc.CreateSolidColorBrush(&ink_muted, None)?;
+        let hov_b = dc.CreateSolidColorBrush(&hover_fill, None)?;
+        Ok([ink_b, muted_b, hov_b])
+    }
+}
+
+fn draw_tray_icons(
+    dc: &ID2D1DeviceContext,
+    tray_icons: &[(RectF, &TrayIconEntry)],
+    rb: RectF,
+    right_hover: Option<HitTarget>,
+    s: f32,
+    hov_b: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+) -> Result<()> {
+    unsafe {
+        for (i, (rc, entry)) in tray_icons.iter().enumerate() {
+            let loc = RectF::new(rc.x - rb.x, rc.y - rb.y, rc.w, rc.h);
+            if right_hover == Some(HitTarget::TrayIcon(i)) {
+                draw_round_rect(dc, loc, 6.0 * s, hov_b);
+            }
+            if let Some(bmp) = &entry.icon {
+                let pad = 3.0 * s;
+                let dest = D2D_RECT_F {
+                    left: loc.x + pad,
+                    top: loc.y + pad,
+                    right: loc.right() - pad,
+                    bottom: loc.bottom() - pad,
+                };
+                draw_bitmap(dc, bmp, dest, 1.0)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn draw_caption_pill(
+    dc: &ID2D1DeviceContext,
+    light_theme: bool,
+    wtext: &[u16],
+    fmt: &IDWriteTextFormat,
+    (cap_w, cap_h): (f32, f32),
+) -> Result<()> {
+    let bg_col = if light_theme {
+        d2d_rgba(0.97, 0.98, 1.0, 0.95)
+    } else {
+        d2d_rgba(0.11, 0.12, 0.15, 0.93)
+    };
+    let rim_col = if light_theme {
+        d2d_rgba(0.0, 0.0, 0.0, 0.14)
+    } else {
+        d2d_rgba(1.0, 1.0, 1.0, 0.24)
+    };
+    let txt_col = if light_theme {
+        d2d_rgba(0.07, 0.08, 0.10, 0.96)
+    } else {
+        d2d_rgba(0.97, 0.98, 1.0, 0.98)
+    };
+    unsafe {
+        let bg = dc.CreateSolidColorBrush(&bg_col, None)?;
+        let rim = dc.CreateSolidColorBrush(&rim_col, None)?;
+        let txt = dc.CreateSolidColorBrush(&txt_col, None)?;
+        let rr = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: cap_w - 0.5,
+                bottom: cap_h - 0.5,
+            },
+            radiusX: (cap_h - 1.0) * 0.5,
+            radiusY: (cap_h - 1.0) * 0.5,
+        };
+        dc.FillRoundedRectangle(&rr, &bg);
+        dc.DrawRoundedRectangle(&rr, &rim, 1.0, None);
+        dc.DrawText(
+            wtext,
+            fmt,
+            &rr.rect,
+            &txt,
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    Ok(())
 }
 
 unsafe fn draw_round_rect(

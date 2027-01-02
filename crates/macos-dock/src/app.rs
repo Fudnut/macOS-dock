@@ -222,25 +222,7 @@ impl DockApp {
         style_override: Option<DockStyle>,
         disable_hide_taskbar: bool,
     ) -> Result<()> {
-        let mut config = DockConfig::load().map_err(|reason| {
-            use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MessageBoxW};
-            let message = dock_win::to_wide(&format!(
-                "{reason}\n\nYour settings were left unchanged. Repair or rename the file and restart the dock."
-            ));
-            unsafe {
-                MessageBoxW(None, windows::core::PCWSTR(message.as_ptr()), w!("macOS-dock"), MB_ICONWARNING);
-            }
-            anyhow::Error::msg(reason)
-        })?;
-        if let Some(e) = edge_override {
-            config.edge = e;
-        }
-        if let Some(s) = style_override {
-            config.style = s;
-        }
-        if disable_hide_taskbar {
-            config.hide_windows_taskbar = false;
-        }
+        let mut config = load_config(edge_override, style_override, disable_hide_taskbar)?;
 
         let _com = dock_win::initialize_com().context("Initialize shell COM apartment")?;
         if !config.pins_imported && config.pinned_apps.is_empty() {
@@ -249,6 +231,61 @@ impl DockApp {
             let _ = config.save();
         }
 
+        let mut app = DockApp::new(config)?;
+
+        spawn_recycle_bin_poller(
+            app.hwnd.0 as isize,
+            app.bin_poller_full.clone(),
+            app.bin_poller_stop.clone(),
+        );
+
+        app.refresh_windows();
+        app.tray_icons = app.tray_host.snapshot();
+        app.apply_shell_integrations();
+        app.relayout_and_render(true);
+
+        unsafe {
+            let _ = SetTimer(Some(app.hwnd), TIMER_ANIM, 16, None);
+            let _ = SetTimer(Some(app.hwnd), TIMER_REFRESH, 250, None);
+            let _ = SetTimer(Some(app.hwnd), TIMER_STATUS, 2000, None);
+            let _ = SetTimer(Some(app.hwnd), TIMER_EDGE_SENSOR, 60, None);
+        }
+
+        log::info!(
+            "Dock loop starting: win_rect={:?} mid_pill=({:.0},{:.0},{:.0}x{:.0}) slots={} mag={:?} fs={}",
+            app.surface.window_rect,
+            app.surface.middle_pill.x,
+            app.surface.middle_pill.y,
+            app.surface.middle_pill.w,
+            app.surface.middle_pill.h,
+            app.slots.len(),
+            app.config.magnification,
+            app.fullscreen_active,
+        );
+
+        APP_CELL.with(|cell| {
+            *cell.borrow_mut() = Some(app);
+        });
+
+        // Main Win32 message loop.
+        let mut msg = MSG::default();
+        unsafe {
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+
+        // Clean shutdown: restore Windows 11 taskbar, remove AppBar, stop tray proxy.
+        APP_CELL.with(|cell| {
+            if let Some(mut app) = cell.borrow_mut().take() {
+                app.shutdown();
+            }
+        });
+        Ok(())
+    }
+
+    fn new(config: DockConfig) -> Result<Self> {
         let monitor = primary_monitor().context("No active display monitor found")?;
         let status = read_system_status(config.clock_24h);
 
@@ -286,7 +323,7 @@ impl DockApp {
             headroom_px: 60.0,
         };
 
-        let mut app = DockApp {
+        Ok(DockApp {
             hwnd,
             taskbar_created_msg,
             config,
@@ -333,58 +370,7 @@ impl DockApp {
             bin_poller_stop: Arc::new((Mutex::new(false), Condvar::new())),
             window_shown: false,
             applied_region_rects: Vec::new(),
-        };
-
-        spawn_recycle_bin_poller(
-            hwnd.0 as isize,
-            app.bin_poller_full.clone(),
-            app.bin_poller_stop.clone(),
-        );
-
-        app.refresh_windows();
-        app.tray_icons = app.tray_host.snapshot();
-        app.apply_shell_integrations();
-        app.relayout_and_render(true);
-
-        unsafe {
-            let _ = SetTimer(Some(hwnd), TIMER_ANIM, 16, None);
-            let _ = SetTimer(Some(hwnd), TIMER_REFRESH, 250, None);
-            let _ = SetTimer(Some(hwnd), TIMER_STATUS, 2000, None);
-            let _ = SetTimer(Some(hwnd), TIMER_EDGE_SENSOR, 60, None);
-        }
-
-        log::info!(
-            "Dock loop starting: win_rect={:?} mid_pill=({:.0},{:.0},{:.0}x{:.0}) slots={} mag={:?} fs={}",
-            app.surface.window_rect,
-            app.surface.middle_pill.x,
-            app.surface.middle_pill.y,
-            app.surface.middle_pill.w,
-            app.surface.middle_pill.h,
-            app.slots.len(),
-            app.config.magnification,
-            app.fullscreen_active,
-        );
-
-        APP_CELL.with(|cell| {
-            *cell.borrow_mut() = Some(app);
-        });
-
-        // Main Win32 message loop.
-        let mut msg = MSG::default();
-        unsafe {
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-        }
-
-        // Clean shutdown: restore Windows 11 taskbar, remove AppBar, stop tray proxy.
-        APP_CELL.with(|cell| {
-            if let Some(mut app) = cell.borrow_mut().take() {
-                app.shutdown();
-            }
-        });
-        Ok(())
+        })
     }
 
     fn shutdown(&mut self) {
@@ -483,12 +469,7 @@ impl DockApp {
                 if let Some(ref mut tp) = self.tray_popup {
                     tp.hide();
                 }
-                if self.window_shown {
-                    unsafe {
-                        let _ = ShowWindow(self.hwnd, SW_HIDE);
-                    }
-                    self.window_shown = false;
-                }
+                self.hide_window();
             }
         }
         items_changed || fs_changed
@@ -634,12 +615,7 @@ impl DockApp {
     fn relayout_and_render(&mut self, force_window_move: bool) {
         let should_show = !self.fullscreen_active && self.hide_spring.value < 0.99;
         if !should_show {
-            if self.window_shown {
-                unsafe {
-                    let _ = ShowWindow(self.hwnd, SW_HIDE);
-                }
-                self.window_shown = false;
-            }
+            self.hide_window();
             return;
         }
 
@@ -650,80 +626,8 @@ impl DockApp {
 
         // Compute rest strip geometry FIRST so `rest_strip_start` is 100% invariant while magnifying.
         let (rest_slots_l, rest_mid_l) = rest_spans(&slot_kinds, self.config.icon_size);
-        let max_mid_l = {
-            let mon_span_l = if vert {
-                self.monitor.rect.height() as f32 / s
-            } else {
-                self.monitor.rect.width() as f32 / s
-            };
-            (mon_span_l - 300.0).max(200.0)
-        };
-
-        let (rest_left_l, rest_mid_clamped, rest_right_l) =
-            self.section_lengths_logical(rest_mid_l.min(max_mid_l));
-        let rest_surface = compute_surface_layout(&LayoutParams {
-            monitor: self.monitor.rect,
-            scale: s,
-            edge,
-            style: self.config.style,
-            icon_size: self.config.icon_size,
-            peak_factor: self.config.magnification.peak(),
-            edge_gap: self.config.edge_gap,
-            left_len: rest_left_l,
-            middle_len: rest_mid_clamped,
-            right_len: rest_right_l,
-            growth_pad: 44.0,
-            hide_progress: self.hide_spring.value.clamp(0.0, 1.0),
-        });
-        let sep_px = 14.0 * s;
-        let rest_mp = rest_surface.middle_pill;
-        let rest_mid_origin = match self.config.style {
-            DockStyle::Islands => {
-                if vert {
-                    rest_mp.y
-                } else {
-                    rest_mp.x
-                }
-            }
-            DockStyle::Unified => {
-                let left_px = rest_left_l * s;
-                if vert {
-                    rest_mp.y
-                        + if rest_left_l > 0.0 {
-                            left_px + sep_px
-                        } else {
-                            0.0
-                        }
-                } else {
-                    rest_mp.x
-                        + if rest_left_l > 0.0 {
-                            left_px + sep_px
-                        } else {
-                            0.0
-                        }
-                }
-            }
-        };
-        let rest_avail_mid = match self.config.style {
-            DockStyle::Islands => {
-                if vert {
-                    rest_mp.h
-                } else {
-                    rest_mp.w
-                }
-            }
-            DockStyle::Unified => {
-                let total = if vert { rest_mp.h } else { rest_mp.w };
-                let l_take = if rest_left_l > 0.0 {
-                    rest_left_l * s + sep_px
-                } else {
-                    0.0
-                };
-                let r_take = rest_right_l * s + sep_px;
-                (total - l_take - r_take).max(40.0)
-            }
-        };
-        let rest_strip_start = rest_mid_origin + ((rest_avail_mid - rest_mid_l * s) * 0.5).max(0.0);
+        let max_mid_l = self.max_middle_len();
+        let rest_strip_start = self.rest_strip_start(rest_mid_l, max_mid_l);
 
         // Update pointer_along_rest BEFORE computing magnified_spans (zero lag, zero drift!).
         if let Some((px_x, px_y)) = self.pointer_local
@@ -745,21 +649,128 @@ impl DockApp {
 
         let (left_l, mid_l, right_l) = self.section_lengths_logical(mag_mid_l);
 
-        let new_surface = compute_surface_layout(&LayoutParams {
+        let new_surface = compute_surface_layout(&self.surface_params(left_l, mid_l, right_l));
+        self.apply_surface(new_surface, force_window_move);
+
+        // Lay out Left, Middle, and Right sub-controls inside the glass pill(s).
+        let (left_box, right_box) = self.side_boxes(left_l, right_l);
+        self.layout_left_buttons(left_box);
+
+        // --- Middle app & place icons ---
+        // Center the strip inside the allocated middle span (important when Unified pill is clamped).
+        let strip_start = self.strip_start(self.surface.middle_pill, left_l, right_l, mag_mid_l);
+        let bounce_info = self.active_bounce();
+        self.layout_slots(
+            strip_start,
+            &mag_spans_l,
+            &rest_slots_l,
+            bounce_info,
+            presence_val,
+        );
+        self.layout_right_section(right_box);
+        self.render_frame(left_box, right_box);
+        self.update_window_region();
+        self.show_window();
+    }
+
+    fn hide_window(&mut self) {
+        if self.window_shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.window_shown = false;
+        }
+    }
+
+    fn max_middle_len(&self) -> f32 {
+        let s = self.monitor.scale();
+        let vert = self.config.edge.is_vertical();
+        let mon_span_l = if vert {
+            self.monitor.rect.height() as f32 / s
+        } else {
+            self.monitor.rect.width() as f32 / s
+        };
+        (mon_span_l - 300.0).max(200.0)
+    }
+
+    fn surface_params(&self, left_len: f32, middle_len: f32, right_len: f32) -> LayoutParams {
+        LayoutParams {
             monitor: self.monitor.rect,
-            scale: s,
-            edge,
+            scale: self.monitor.scale(),
+            edge: self.config.edge,
             style: self.config.style,
             icon_size: self.config.icon_size,
             peak_factor: self.config.magnification.peak(),
             edge_gap: self.config.edge_gap,
-            left_len: left_l,
-            middle_len: mid_l,
-            right_len: right_l,
+            left_len,
+            middle_len,
+            right_len,
             growth_pad: 44.0,
             hide_progress: self.hide_spring.value.clamp(0.0, 1.0),
-        });
+        }
+    }
 
+    fn strip_start(&self, pill: RectF, left_l: f32, right_l: f32, strip_l: f32) -> f32 {
+        let s = self.monitor.scale();
+        let vert = self.config.edge.is_vertical();
+        let sep_px = 14.0 * s;
+        let mid_origin_along = match self.config.style {
+            DockStyle::Islands => {
+                if vert {
+                    pill.y
+                } else {
+                    pill.x
+                }
+            }
+            DockStyle::Unified => {
+                let left_px = left_l * s;
+                if vert {
+                    pill.y + if left_l > 0.0 { left_px + sep_px } else { 0.0 }
+                } else {
+                    pill.x + if left_l > 0.0 { left_px + sep_px } else { 0.0 }
+                }
+            }
+        };
+        let mag_mid_px = strip_l * s;
+        let avail_mid_px = match self.config.style {
+            DockStyle::Islands => {
+                if vert {
+                    pill.h
+                } else {
+                    pill.w
+                }
+            }
+            DockStyle::Unified => {
+                let total = if vert { pill.h } else { pill.w };
+                let l_take = if left_l > 0.0 {
+                    left_l * s + sep_px
+                } else {
+                    0.0
+                };
+                let r_take = right_l * s + sep_px;
+                (total - l_take - r_take).max(40.0)
+            }
+        };
+        mid_origin_along + ((avail_mid_px - mag_mid_px) * 0.5).max(0.0)
+    }
+
+    fn rest_strip_start(&self, rest_mid_l: f32, max_mid_l: f32) -> f32 {
+        let (rest_left_l, rest_mid_clamped, rest_right_l) =
+            self.section_lengths_logical(rest_mid_l.min(max_mid_l));
+        let rest_surface = compute_surface_layout(&self.surface_params(
+            rest_left_l,
+            rest_mid_clamped,
+            rest_right_l,
+        ));
+        self.strip_start(
+            rest_surface.middle_pill,
+            rest_left_l,
+            rest_right_l,
+            rest_mid_l,
+        )
+    }
+
+    fn apply_surface(&mut self, new_surface: DockSurfaceLayout, force_window_move: bool) {
         let moved = force_window_move || new_surface.window_rect != self.surface.window_rect;
         self.surface = new_surface;
 
@@ -777,34 +788,33 @@ impl DockApp {
                 );
             }
         }
+    }
 
-        // Lay out Left, Middle, and Right sub-controls inside the glass pill(s).
+    fn side_boxes(&self, left_l: f32, right_l: f32) -> (Option<RectF>, Option<RectF>) {
+        let s = self.monitor.scale();
+        let vert = self.config.edge.is_vertical();
         let mp = self.surface.middle_pill;
-
-        let (left_box, mid_origin_along, right_box) = match self.config.style {
-            DockStyle::Islands => {
-                let lb = self.surface.left_pill;
-                let rb = self.surface.right_pill;
-                let mid_start = if vert { mp.y } else { mp.x };
-                (lb, mid_start, rb)
-            }
+        match self.config.style {
+            DockStyle::Islands => (self.surface.left_pill, self.surface.right_pill),
             DockStyle::Unified => {
                 let left_px = left_l * s;
                 let right_px = right_l * s;
                 if vert {
                     let lb = (left_l > 0.0).then_some(RectF::new(mp.x, mp.y, mp.w, left_px));
-                    let mid_y = mp.y + if left_l > 0.0 { left_px + sep_px } else { 0.0 };
                     let rb = Some(RectF::new(mp.x, mp.bottom() - right_px, mp.w, right_px));
-                    (lb, mid_y, rb)
+                    (lb, rb)
                 } else {
                     let lb = (left_l > 0.0).then_some(RectF::new(mp.x, mp.y, left_px, mp.h));
-                    let mid_x = mp.x + if left_l > 0.0 { left_px + sep_px } else { 0.0 };
                     let rb = Some(RectF::new(mp.right() - right_px, mp.y, right_px, mp.h));
-                    (lb, mid_x, rb)
+                    (lb, rb)
                 }
             }
-        };
+        }
+    }
 
+    fn layout_left_buttons(&mut self, left_box: Option<RectF>) {
+        let s = self.monitor.scale();
+        let vert = self.config.edge.is_vertical();
         // --- Left section buttons (Start + Search) ---
         if let Some(lb) = left_box {
             let btn_sz = 34.0 * s;
@@ -831,32 +841,10 @@ impl DockApp {
             self.start_btn = None;
             self.search_btn = None;
         }
+    }
 
-        // --- Middle app & place icons ---
-        // Center the strip inside the allocated middle span (important when Unified pill is clamped).
-        let mag_mid_px = mag_mid_l * s;
-        let avail_mid_px = match self.config.style {
-            DockStyle::Islands => {
-                if vert {
-                    mp.h
-                } else {
-                    mp.w
-                }
-            }
-            DockStyle::Unified => {
-                let total = if vert { mp.h } else { mp.w };
-                let l_take = if left_l > 0.0 {
-                    left_l * s + sep_px
-                } else {
-                    0.0
-                };
-                let r_take = right_l * s + sep_px;
-                (total - l_take - r_take).max(40.0)
-            }
-        };
-        let strip_start = mid_origin_along + ((avail_mid_px - mag_mid_px) * 0.5).max(0.0);
-
-        let icon_pad_outer = 8.0 * s; // baseline offset from outer glass edge (leaves room for running dot)
+    fn active_bounce(&mut self) -> Option<(String, f32)> {
+        let s = self.monitor.scale();
         let now = Instant::now();
         let bounce_info = self.bounce.as_ref().and_then(|b| {
             let elapsed = now.duration_since(b.started).as_secs_f32();
@@ -869,13 +857,25 @@ impl DockApp {
         if bounce_info.is_none() {
             self.bounce = None;
         }
+        bounce_info
+    }
+
+    fn layout_slots(
+        &mut self,
+        strip_start: f32,
+        mag_spans_l: &[(f32, f32)],
+        rest_slots_l: &[(f32, f32)],
+        bounce_info: Option<(String, f32)>,
+        presence_val: f32,
+    ) {
+        let s = self.monitor.scale();
+        let edge = self.config.edge;
+        let mp = self.surface.middle_pill;
+        let icon_pad_outer = 8.0 * s; // baseline offset from outer glass edge (leaves room for running dot)
 
         self.slots.clear();
-        for (idx, ((&(off_l, size_l), &(r_off_l, r_w_l)), item)) in mag_spans_l
-            .iter()
-            .zip(&rest_slots_l)
-            .zip(&self.items)
-            .enumerate()
+        for ((&(off_l, size_l), &(r_off_l, r_w_l)), item) in
+            mag_spans_l.iter().zip(rest_slots_l).zip(&self.items)
         {
             let pos = strip_start + off_l * s;
             let sz = size_l * s;
@@ -897,58 +897,14 @@ impl DockApp {
                 0.0
             };
 
-            let rect = match edge {
-                DockEdge::Bottom => {
-                    let y = mp.bottom() - icon_pad_outer - sz - lift_px - bounce_px;
-                    RectF::new(pos, y, sz, sz)
-                }
-                DockEdge::Top => {
-                    // Icons swell and pop DOWNWARD out of the top glass pill!
-                    let y = mp.y + icon_pad_outer + lift_px + bounce_px;
-                    RectF::new(pos, y, sz, sz)
-                }
-                DockEdge::Left => {
-                    // Icons swell and pop RIGHTWARD out of the left glass pill!
-                    let x = mp.x + icon_pad_outer + lift_px + bounce_px;
-                    RectF::new(x, pos, sz, sz)
-                }
-                DockEdge::Right => {
-                    // Icons swell and pop LEFTWARD out of the right glass pill!
-                    let x = mp.right() - icon_pad_outer - sz - lift_px - bounce_px;
-                    RectF::new(x, pos, sz, sz)
-                }
-            };
+            let rect = slot_rect(edge, mp, pos, sz, icon_pad_outer, lift_px, bounce_px);
             // Hit rect covers both the icon and the band back to the glass edge.
-            let hit_rect = match edge {
-                DockEdge::Bottom => RectF::new(
-                    rect.x - 3.0 * s,
-                    rect.y,
-                    rect.w + 6.0 * s,
-                    mp.bottom() - rect.y,
-                ),
-                DockEdge::Top => RectF::new(
-                    rect.x - 3.0 * s,
-                    mp.y,
-                    rect.w + 6.0 * s,
-                    rect.bottom() - mp.y,
-                ),
-                DockEdge::Left => RectF::new(
-                    mp.x,
-                    rect.y - 3.0 * s,
-                    rect.right() - mp.x,
-                    rect.h + 6.0 * s,
-                ),
-                DockEdge::Right => RectF::new(
-                    rect.x,
-                    rect.y - 3.0 * s,
-                    mp.right() - rect.x,
-                    rect.h + 6.0 * s,
-                ),
-            };
-            let _ = idx;
+            let hit_rect = slot_hit_rect(edge, mp, rect, s);
             self.slots.push(RenderedSlot { rect, hit_rect });
         }
+    }
 
+    fn layout_right_section(&mut self, right_box: Option<RectF>) {
         // --- Right section: Live System Tray, Volume, Network, Clock & Date, Settings Gear ---
         self.tray_rects.clear();
         self.tray_overflow_btn = None;
@@ -961,70 +917,14 @@ impl DockApp {
             if self.config.show_tray_and_clock {
                 let visible_tray = self.tray_icons.len().min(MAX_VISIBLE_TRAY_ICONS);
                 let has_overflow = self.tray_icons.len() > MAX_VISIBLE_TRAY_ICONS;
-                let cell = 24.0 * s;
 
-                if vert {
-                    let mut y = rb.y + 8.0 * s;
-                    if visible_tray > 0 {
-                        let col0 = rb.center_x() - cell;
-                        for i in 0..visible_tray {
-                            let cx = col0 + (i % 2) as f32 * cell;
-                            let cy = y + (i / 2) as f32 * cell;
-                            self.tray_rects.push(RectF::new(cx, cy, cell, cell));
-                        }
-                        y += visible_tray.div_ceil(2) as f32 * cell + 2.0 * s;
-                        if has_overflow {
-                            self.tray_overflow_btn =
-                                Some(RectF::new(rb.center_x() - 12.0 * s, y, 24.0 * s, 18.0 * s));
-                            y += 20.0 * s;
-                        }
-                        y += 6.0 * s;
-                    }
-                    let btn_w = 26.0 * s;
-                    self.volume_btn = Some(RectF::new(
-                        rb.center_x() - btn_w - 1.0 * s,
-                        y,
-                        btn_w,
-                        24.0 * s,
-                    ));
-                    self.network_btn =
-                        Some(RectF::new(rb.center_x() + 1.0 * s, y, btn_w, 24.0 * s));
-                    y += 28.0 * s;
-                    self.clock_rect = Some(RectF::new(rb.x + 3.0 * s, y, rb.w - 6.0 * s, 40.0 * s));
-                    y += 42.0 * s;
-                    self.settings_btn =
-                        Some(RectF::new(rb.center_x() - 12.0 * s, y, 24.0 * s, 24.0 * s));
+                if self.config.edge.is_vertical() {
+                    self.layout_tray_vertical(rb, visible_tray, has_overflow);
                 } else {
-                    let cy = rb.center_y();
-                    let mut x = rb.x + 8.0 * s;
-                    for _ in 0..visible_tray {
-                        self.tray_rects
-                            .push(RectF::new(x, cy - cell * 0.5, cell, cell));
-                        x += cell;
-                    }
-                    if has_overflow {
-                        self.tray_overflow_btn =
-                            Some(RectF::new(x, cy - 11.0 * s, 18.0 * s, 22.0 * s));
-                        x += 20.0 * s;
-                    }
-                    if visible_tray > 0 {
-                        x += 6.0 * s;
-                    }
-                    self.volume_btn = Some(RectF::new(x, cy - 14.0 * s, 26.0 * s, 28.0 * s));
-                    x += 28.0 * s;
-                    self.network_btn = Some(RectF::new(x, cy - 14.0 * s, 24.0 * s, 28.0 * s));
-                    x += 26.0 * s;
-                    let gear_w = 24.0 * s;
-                    let clock_w = (rb.right() - 8.0 * s - gear_w - 4.0 * s - x).max(60.0 * s);
-                    self.clock_rect = Some(RectF::new(x, cy - 19.0 * s, clock_w, 38.0 * s));
-                    self.settings_btn = Some(RectF::new(
-                        rb.right() - 8.0 * s - gear_w,
-                        cy - 12.0 * s,
-                        gear_w,
-                        24.0 * s,
-                    ));
+                    self.layout_tray_horizontal(rb, visible_tray, has_overflow);
                 }
             } else {
+                let s = self.monitor.scale();
                 let sz = 24.0 * s;
                 self.settings_btn = Some(RectF::new(
                     rb.center_x() - sz * 0.5,
@@ -1034,8 +934,76 @@ impl DockApp {
                 ));
             }
         }
+    }
 
-        // Ensure all icon bitmaps are cached before borrowing for render.
+    fn layout_tray_vertical(&mut self, rb: RectF, visible_tray: usize, has_overflow: bool) {
+        let s = self.monitor.scale();
+        let cell = 24.0 * s;
+
+        let mut y = rb.y + 8.0 * s;
+        if visible_tray > 0 {
+            let col0 = rb.center_x() - cell;
+            for i in 0..visible_tray {
+                let cx = col0 + (i % 2) as f32 * cell;
+                let cy = y + (i / 2) as f32 * cell;
+                self.tray_rects.push(RectF::new(cx, cy, cell, cell));
+            }
+            y += visible_tray.div_ceil(2) as f32 * cell + 2.0 * s;
+            if has_overflow {
+                self.tray_overflow_btn =
+                    Some(RectF::new(rb.center_x() - 12.0 * s, y, 24.0 * s, 18.0 * s));
+                y += 20.0 * s;
+            }
+            y += 6.0 * s;
+        }
+        let btn_w = 26.0 * s;
+        self.volume_btn = Some(RectF::new(
+            rb.center_x() - btn_w - 1.0 * s,
+            y,
+            btn_w,
+            24.0 * s,
+        ));
+        self.network_btn = Some(RectF::new(rb.center_x() + 1.0 * s, y, btn_w, 24.0 * s));
+        y += 28.0 * s;
+        self.clock_rect = Some(RectF::new(rb.x + 3.0 * s, y, rb.w - 6.0 * s, 40.0 * s));
+        y += 42.0 * s;
+        self.settings_btn = Some(RectF::new(rb.center_x() - 12.0 * s, y, 24.0 * s, 24.0 * s));
+    }
+
+    fn layout_tray_horizontal(&mut self, rb: RectF, visible_tray: usize, has_overflow: bool) {
+        let s = self.monitor.scale();
+        let cell = 24.0 * s;
+
+        let cy = rb.center_y();
+        let mut x = rb.x + 8.0 * s;
+        for _ in 0..visible_tray {
+            self.tray_rects
+                .push(RectF::new(x, cy - cell * 0.5, cell, cell));
+            x += cell;
+        }
+        if has_overflow {
+            self.tray_overflow_btn = Some(RectF::new(x, cy - 11.0 * s, 18.0 * s, 22.0 * s));
+            x += 20.0 * s;
+        }
+        if visible_tray > 0 {
+            x += 6.0 * s;
+        }
+        self.volume_btn = Some(RectF::new(x, cy - 14.0 * s, 26.0 * s, 28.0 * s));
+        x += 28.0 * s;
+        self.network_btn = Some(RectF::new(x, cy - 14.0 * s, 24.0 * s, 28.0 * s));
+        x += 26.0 * s;
+        let gear_w = 24.0 * s;
+        let clock_w = (rb.right() - 8.0 * s - gear_w - 4.0 * s - x).max(60.0 * s);
+        self.clock_rect = Some(RectF::new(x, cy - 19.0 * s, clock_w, 38.0 * s));
+        self.settings_btn = Some(RectF::new(
+            rb.right() - 8.0 * s - gear_w,
+            cy - 12.0 * s,
+            gear_w,
+            24.0 * s,
+        ));
+    }
+
+    fn cache_icons(&mut self) -> Vec<IconSource> {
         let icon_keys: Vec<(IconSource, Option<IconSource>)> = self
             .items
             .iter()
@@ -1050,11 +1018,72 @@ impl DockApp {
                 let _ = self.icons.get_or_load(primary, fallback.as_ref());
             }
         }
-        let item_key_list: Vec<IconSource> = icon_keys.iter().map(|(p, _)| p.clone()).collect();
-        let item_bitmaps: Vec<Option<&IconBitmap>> = icon_keys
+        icon_keys.iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    fn hover_caption(&self) -> Option<(String, RectF)> {
+        // Build hover caption if pointer hovers an item, tray icon, or button (and popups aren't showing).
+        let preview_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
+        let tray_popup_vis = self.tray_popup.as_ref().is_some_and(|t| t.is_visible());
+        if self.drag.as_ref().is_some_and(|d| d.active) || tray_popup_vis {
+            None
+        } else {
+            match self.hovered {
+                Some(HitTarget::Item(idx)) if !preview_vis => self
+                    .items
+                    .get(idx)
+                    .zip(self.slots.get(idx))
+                    .and_then(|(it, sl)| {
+                        let lbl = it.label();
+                        (!lbl.is_empty()).then(|| (lbl.to_string(), sl.rect))
+                    }),
+                Some(HitTarget::TrayIcon(idx)) => self
+                    .tray_icons
+                    .get(idx)
+                    .zip(self.tray_rects.get(idx))
+                    .map(|(t, r)| {
+                        let tip = t.tip.lines().next().unwrap_or("Tray App");
+                        (tip.to_string(), *r)
+                    }),
+                Some(HitTarget::TrayOverflow) => self
+                    .tray_overflow_btn
+                    .map(|r| ("Hidden Tray Icons".into(), r)),
+                Some(HitTarget::StartButton) => self.start_btn.map(|r| ("Start".into(), r)),
+                Some(HitTarget::SearchButton) => self.search_btn.map(|r| ("Search".into(), r)),
+                Some(HitTarget::Volume) => self.volume_btn.map(|r| (self.volume_label(), r)),
+                Some(HitTarget::Network) => self.network_btn.map(|r| {
+                    (
+                        if self.status.online {
+                            "Network: Connected".into()
+                        } else {
+                            "Network: Offline".into()
+                        },
+                        r,
+                    )
+                }),
+                Some(HitTarget::Settings) => self.settings_btn.map(|r| ("Dock Settings".into(), r)),
+                _ => None,
+            }
+        }
+    }
+
+    fn volume_label(&self) -> String {
+        if self.status.muted {
+            "Volume: Muted (scroll to adjust)".into()
+        } else {
+            format!("Volume: {}% (scroll to adjust)", self.status.volume_percent)
+        }
+    }
+
+    fn render_frame(&mut self, left_box: Option<RectF>, right_box: Option<RectF>) {
+        let s = self.monitor.scale();
+        let edge = self.config.edge;
+        // Ensure all icon bitmaps are cached before borrowing for render.
+        let item_key_list = self.cache_icons();
+        let item_bitmaps: Vec<Option<&IconBitmap>> = item_key_list
             .iter()
             .enumerate()
-            .map(|(i, (primary, _))| {
+            .map(|(i, primary)| {
                 if matches!(self.items[i], DockItem::Separator) {
                     None
                 } else {
@@ -1070,59 +1099,7 @@ impl DockApp {
             .zip(self.tray_icons.iter())
             .collect();
 
-        // Build hover caption if pointer hovers an item, tray icon, or button (and popups aren't showing).
-        let preview_vis = self.preview.as_ref().is_some_and(|p| p.is_visible());
-        let tray_popup_vis = self.tray_popup.as_ref().is_some_and(|t| t.is_visible());
-        let hover_caption_owned: Option<(String, RectF)> =
-            if self.drag.as_ref().is_some_and(|d| d.active) || tray_popup_vis {
-                None
-            } else {
-                match self.hovered {
-                    Some(HitTarget::Item(idx)) if !preview_vis => self
-                        .items
-                        .get(idx)
-                        .zip(self.slots.get(idx))
-                        .and_then(|(it, sl)| {
-                            let lbl = it.label();
-                            (!lbl.is_empty()).then(|| (lbl.to_string(), sl.rect))
-                        }),
-                    Some(HitTarget::TrayIcon(idx)) => self
-                        .tray_icons
-                        .get(idx)
-                        .zip(self.tray_rects.get(idx))
-                        .map(|(t, r)| {
-                            let tip = t.tip.lines().next().unwrap_or("Tray App");
-                            (tip.to_string(), *r)
-                        }),
-                    Some(HitTarget::TrayOverflow) => self
-                        .tray_overflow_btn
-                        .map(|r| ("Hidden Tray Icons".into(), r)),
-                    Some(HitTarget::StartButton) => self.start_btn.map(|r| ("Start".into(), r)),
-                    Some(HitTarget::SearchButton) => self.search_btn.map(|r| ("Search".into(), r)),
-                    Some(HitTarget::Volume) => self.volume_btn.map(|r| {
-                        let s = if self.status.muted {
-                            "Volume: Muted (scroll to adjust)".into()
-                        } else {
-                            format!("Volume: {}% (scroll to adjust)", self.status.volume_percent)
-                        };
-                        (s, r)
-                    }),
-                    Some(HitTarget::Network) => self.network_btn.map(|r| {
-                        (
-                            if self.status.online {
-                                "Network: Connected".into()
-                            } else {
-                                "Network: Offline".into()
-                            },
-                            r,
-                        )
-                    }),
-                    Some(HitTarget::Settings) => {
-                        self.settings_btn.map(|r| ("Dock Settings".into(), r))
-                    }
-                    _ => None,
-                }
-            };
+        let hover_caption_owned = self.hover_caption();
 
         let dragging_slot = self
             .drag
@@ -1167,8 +1144,9 @@ impl DockApp {
         if let Err(e) = self.renderer.render(&frame) {
             log::error!("Render error: {e}");
         }
-        self.update_window_region();
+    }
 
+    fn show_window(&mut self) {
         if !self.window_shown {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
@@ -1991,6 +1969,163 @@ impl DockApp {
             }
         }
     }
+
+    fn on_taskbar_created(&mut self) {
+        self.taskbar.re_enforce();
+        self.apply_shell_integrations();
+        self.relayout_and_render(true);
+    }
+
+    fn on_bin_updated(&mut self) {
+        let bin_full = self.bin_poller_full.load(Ordering::Relaxed);
+        if bin_full != self.recycle_bin_full {
+            self.recycle_bin_full = bin_full;
+            self.relayout_and_render(false);
+        }
+    }
+
+    fn on_settings_changed(&mut self, updated: DockConfig) {
+        self.config = updated;
+        let _ = self.config.save();
+        if !self.config.auto_hide {
+            self.hide_spring.set_target(0.0);
+        }
+        self.status = read_system_status(self.config.clock_24h);
+        self.apply_shell_integrations();
+        self.refresh_windows();
+        self.relayout_and_render(true);
+    }
+
+    fn on_reimport_pins(&mut self) {
+        self.config.pinned_apps = import_windows_taskbar_pins();
+        self.config.pins_imported = true;
+        let _ = self.config.save();
+        self.icons.clear();
+        self.renderer.clear_icon_brushes();
+        self.refresh_windows();
+        self.relayout_and_render(false);
+    }
+
+    fn on_timer(&mut self, id: usize) {
+        match id {
+            TIMER_ANIM => self.on_anim_tick(),
+            TIMER_EDGE_SENSOR => self.on_edge_sensor_tick(),
+            TIMER_REFRESH => {
+                let changed = self.refresh_windows();
+                self.taskbar.re_enforce();
+                if changed {
+                    self.relayout_and_render(false);
+                }
+            }
+            TIMER_STATUS => {
+                let next = read_system_status(self.config.clock_24h);
+                let bin_full = self.bin_poller_full.load(Ordering::Relaxed);
+                if next != self.status || bin_full != self.recycle_bin_full {
+                    self.status = next;
+                    self.recycle_bin_full = bin_full;
+                    self.relayout_and_render(false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_display_changed(&mut self) {
+        if let Some(mon) = primary_monitor() {
+            self.monitor = mon;
+        }
+        self.status = read_system_status(self.config.clock_24h);
+        self.apply_shell_integrations();
+        self.relayout_and_render(true);
+    }
+}
+
+fn load_config(
+    edge_override: Option<DockEdge>,
+    style_override: Option<DockStyle>,
+    disable_hide_taskbar: bool,
+) -> Result<DockConfig> {
+    let mut config = DockConfig::load().map_err(|reason| {
+        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONWARNING, MessageBoxW};
+        let message = dock_win::to_wide(&format!(
+            "{reason}\n\nYour settings were left unchanged. Repair or rename the file and restart the dock."
+        ));
+        unsafe {
+            MessageBoxW(None, windows::core::PCWSTR(message.as_ptr()), w!("macOS-dock"), MB_ICONWARNING);
+        }
+        anyhow::Error::msg(reason)
+    })?;
+    if let Some(e) = edge_override {
+        config.edge = e;
+    }
+    if let Some(s) = style_override {
+        config.style = s;
+    }
+    if disable_hide_taskbar {
+        config.hide_windows_taskbar = false;
+    }
+    Ok(config)
+}
+
+fn slot_rect(
+    edge: DockEdge,
+    mp: RectF,
+    pos: f32,
+    sz: f32,
+    icon_pad_outer: f32,
+    lift_px: f32,
+    bounce_px: f32,
+) -> RectF {
+    match edge {
+        DockEdge::Bottom => {
+            let y = mp.bottom() - icon_pad_outer - sz - lift_px - bounce_px;
+            RectF::new(pos, y, sz, sz)
+        }
+        DockEdge::Top => {
+            // Icons swell and pop DOWNWARD out of the top glass pill!
+            let y = mp.y + icon_pad_outer + lift_px + bounce_px;
+            RectF::new(pos, y, sz, sz)
+        }
+        DockEdge::Left => {
+            // Icons swell and pop RIGHTWARD out of the left glass pill!
+            let x = mp.x + icon_pad_outer + lift_px + bounce_px;
+            RectF::new(x, pos, sz, sz)
+        }
+        DockEdge::Right => {
+            // Icons swell and pop LEFTWARD out of the right glass pill!
+            let x = mp.right() - icon_pad_outer - sz - lift_px - bounce_px;
+            RectF::new(x, pos, sz, sz)
+        }
+    }
+}
+
+fn slot_hit_rect(edge: DockEdge, mp: RectF, rect: RectF, s: f32) -> RectF {
+    match edge {
+        DockEdge::Bottom => RectF::new(
+            rect.x - 3.0 * s,
+            rect.y,
+            rect.w + 6.0 * s,
+            mp.bottom() - rect.y,
+        ),
+        DockEdge::Top => RectF::new(
+            rect.x - 3.0 * s,
+            mp.y,
+            rect.w + 6.0 * s,
+            rect.bottom() - mp.y,
+        ),
+        DockEdge::Left => RectF::new(
+            mp.x,
+            rect.y - 3.0 * s,
+            rect.right() - mp.x,
+            rect.h + 6.0 * s,
+        ),
+        DockEdge::Right => RectF::new(
+            rect.x,
+            rect.y - 3.0 * s,
+            mp.right() - rect.x,
+            rect.h + 6.0 * s,
+        ),
+    }
 }
 
 /// Deferred modal menu / window request executed AFTER dropping the `APP_CELL` borrow
@@ -2105,15 +2240,27 @@ fn unpack_xy(lparam: LPARAM) -> (f32, f32) {
     (x, y)
 }
 
-unsafe extern "system" fn dock_wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // Check registered TaskbarCreated broadcast (Explorer restarted).
-    // Ignore our own initial TrayHost startup broadcast during the first 3 seconds.
-    let is_taskbar_created = APP_CELL.with(|cell| {
+fn with_app<R>(f: impl FnOnce(&mut DockApp) -> R) -> Option<R> {
+    APP_CELL.with(|cell| {
+        cell.try_borrow_mut()
+            .ok()
+            .and_then(|mut g| g.as_mut().map(f))
+    })
+}
+
+fn client_point(hwnd: HWND, lparam: LPARAM) -> POINT {
+    let mut pt = POINT {
+        x: (lparam.0 & 0xFFFF) as i16 as i32,
+        y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+    };
+    unsafe {
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    pt
+}
+
+fn is_taskbar_created(msg: u32) -> bool {
+    APP_CELL.with(|cell| {
         cell.try_borrow()
             .ok()
             .and_then(|g| {
@@ -2124,283 +2271,139 @@ unsafe extern "system" fn dock_wndproc(
                 })
             })
             .unwrap_or(false)
+    })
+}
+
+fn hit_test_message(hwnd: HWND, lparam: LPARAM) -> LRESULT {
+    let pt = client_point(hwnd, lparam);
+    let hit = APP_CELL.with(|cell| {
+        cell.try_borrow().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|app| app.hit_test_local(pt.x as f32, pt.y as f32))
+        })
     });
-    if is_taskbar_created {
-        APP_CELL.with(|cell| {
-            if let Ok(mut guard) = cell.try_borrow_mut()
-                && let Some(app) = guard.as_mut()
-            {
-                app.taskbar.re_enforce();
-                app.apply_shell_integrations();
-                app.relayout_and_render(true);
+    if hit.is_some() {
+        LRESULT(HTCLIENT as isize)
+    } else {
+        LRESULT(HTTRANSPARENT as isize)
+    }
+}
+
+fn on_mouse_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_MOUSEMOVE => {
+            let (x, y) = unpack_xy(lparam);
+            with_app(|app| app.on_mouse_move(x, y));
+        }
+        WM_MOUSELEAVE => {
+            with_app(DockApp::on_mouse_leave);
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = unpack_xy(lparam);
+            with_app(|app| app.on_left_down(x, y));
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = unpack_xy(lparam);
+            let pending = with_app(|app| app.on_left_up(x, y)).flatten();
+            if let Some(p) = pending {
+                run_pending_menu(p);
             }
-        });
+        }
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = unpack_xy(lparam);
+            with_app(|app| app.on_left_double_click(x, y));
+        }
+        WM_MBUTTONDOWN => {
+            let (x, y) = unpack_xy(lparam);
+            with_app(|app| app.on_middle_down(x, y));
+        }
+        WM_RBUTTONUP => {
+            let (x, y) = unpack_xy(lparam);
+            let pending = with_app(|app| app.on_right_up(x, y)).flatten();
+            if let Some(p) = pending {
+                run_pending_menu(p);
+            }
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let pt = client_point(hwnd, lparam);
+            with_app(|app| app.on_mouse_wheel(delta, pt.x as f32, pt.y as f32));
+        }
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
+fn on_app_message(msg: u32, wparam: WPARAM) -> Option<LRESULT> {
+    match msg {
+        WM_DROPFILES => {
+            with_app(|app| app.on_drop_files(HDROP(wparam.0 as *mut _)));
+        }
+        WM_TRAY_UPDATED => {
+            with_app(|app| {
+                app.tray_icons = app.tray_host.snapshot();
+                app.relayout_and_render(false);
+            });
+        }
+        WM_TRAY_POPUP_ACTION => {
+            if let Some(act) = take_pending_tray_action() {
+                with_app(|app| {
+                    app.tray_host
+                        .click_icon(act.key, act.click, act.screen_x, act.screen_y);
+                });
+            }
+        }
+        WM_BIN_UPDATED => {
+            with_app(DockApp::on_bin_updated);
+        }
+        WM_SETTINGS_CHANGED => {
+            if let Some(updated) = take_updated_config() {
+                with_app(|app| app.on_settings_changed(updated));
+            }
+        }
+        WM_SETTINGS_REIMPORT_PINS => {
+            with_app(DockApp::on_reimport_pins);
+        }
+        WM_SETTINGS_QUIT => unsafe {
+            PostQuitMessage(0);
+        },
+        WM_TIMER => {
+            with_app(|app| app.on_timer(wparam.0));
+        }
+        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_APPBAR_NOTIFY => {
+            with_app(DockApp::on_display_changed);
+        }
+        _ => return None,
+    }
+    Some(LRESULT(0))
+}
+
+unsafe extern "system" fn dock_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // Check registered TaskbarCreated broadcast (Explorer restarted).
+    // Ignore our own initial TrayHost startup broadcast during the first 3 seconds.
+    if is_taskbar_created(msg) {
+        with_app(DockApp::on_taskbar_created);
         return LRESULT(0);
+    }
+    if let Some(result) = on_mouse_message(hwnd, msg, wparam, lparam) {
+        return result;
+    }
+    if let Some(result) = on_app_message(msg, wparam) {
+        return result;
     }
 
     match msg {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
-        WM_NCHITTEST => {
-            let mut pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
-            unsafe {
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            let hit = APP_CELL.with(|cell| {
-                cell.try_borrow().ok().and_then(|g| {
-                    g.as_ref()
-                        .and_then(|app| app.hit_test_local(pt.x as f32, pt.y as f32))
-                })
-            });
-            if hit.is_some() {
-                LRESULT(HTCLIENT as isize)
-            } else {
-                LRESULT(HTTRANSPARENT as isize)
-            }
-        }
-        WM_MOUSEMOVE => {
-            let (x, y) = unpack_xy(lparam);
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_mouse_move(x, y);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_MOUSELEAVE => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_mouse_leave();
-                }
-            });
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
-            let (x, y) = unpack_xy(lparam);
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_left_down(x, y);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_LBUTTONUP => {
-            let (x, y) = unpack_xy(lparam);
-            let pending = APP_CELL.with(|cell| {
-                cell.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().and_then(|app| app.on_left_up(x, y)))
-            });
-            if let Some(p) = pending {
-                run_pending_menu(p);
-            }
-            LRESULT(0)
-        }
-        WM_LBUTTONDBLCLK => {
-            let (x, y) = unpack_xy(lparam);
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_left_double_click(x, y);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_MBUTTONDOWN => {
-            let (x, y) = unpack_xy(lparam);
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_middle_down(x, y);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_RBUTTONUP => {
-            let (x, y) = unpack_xy(lparam);
-            let pending = APP_CELL.with(|cell| {
-                cell.try_borrow_mut()
-                    .ok()
-                    .and_then(|mut g| g.as_mut().and_then(|app| app.on_right_up(x, y)))
-            });
-            if let Some(p) = pending {
-                run_pending_menu(p);
-            }
-            LRESULT(0)
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
-            let mut pt = POINT {
-                x: (lparam.0 & 0xFFFF) as i16 as i32,
-                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
-            };
-            unsafe {
-                let _ = ScreenToClient(hwnd, &mut pt);
-            }
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_mouse_wheel(delta, pt.x as f32, pt.y as f32);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_DROPFILES => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.on_drop_files(HDROP(wparam.0 as *mut _));
-                }
-            });
-            LRESULT(0)
-        }
-        WM_TRAY_UPDATED => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.tray_icons = app.tray_host.snapshot();
-                    app.relayout_and_render(false);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_TRAY_POPUP_ACTION => {
-            if let Some(act) = take_pending_tray_action() {
-                APP_CELL.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(app) = guard.as_mut()
-                    {
-                        app.tray_host
-                            .click_icon(act.key, act.click, act.screen_x, act.screen_y);
-                    }
-                });
-            }
-            LRESULT(0)
-        }
-        WM_BIN_UPDATED => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    let bin_full = app.bin_poller_full.load(Ordering::Relaxed);
-                    if bin_full != app.recycle_bin_full {
-                        app.recycle_bin_full = bin_full;
-                        app.relayout_and_render(false);
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        WM_SETTINGS_CHANGED => {
-            if let Some(updated) = take_updated_config() {
-                APP_CELL.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(app) = guard.as_mut()
-                    {
-                        app.config = updated;
-                        let _ = app.config.save();
-                        if !app.config.auto_hide {
-                            app.hide_spring.set_target(0.0);
-                        }
-                        app.status = read_system_status(app.config.clock_24h);
-                        app.apply_shell_integrations();
-                        app.refresh_windows();
-                        app.relayout_and_render(true);
-                    }
-                });
-            }
-            LRESULT(0)
-        }
-        WM_SETTINGS_REIMPORT_PINS => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    app.config.pinned_apps = import_windows_taskbar_pins();
-                    app.config.pins_imported = true;
-                    let _ = app.config.save();
-                    app.icons.clear();
-                    app.renderer.clear_icon_brushes();
-                    app.refresh_windows();
-                    app.relayout_and_render(false);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_SETTINGS_QUIT => {
-            unsafe {
-                PostQuitMessage(0);
-            }
-            LRESULT(0)
-        }
-        WM_TIMER => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    match wparam.0 {
-                        TIMER_ANIM => app.on_anim_tick(),
-                        TIMER_EDGE_SENSOR => app.on_edge_sensor_tick(),
-                        TIMER_REFRESH => {
-                            let changed = app.refresh_windows();
-                            app.taskbar.re_enforce();
-                            if changed {
-                                app.relayout_and_render(false);
-                            }
-                        }
-                        TIMER_STATUS => {
-                            let next = read_system_status(app.config.clock_24h);
-                            let bin_full = app.bin_poller_full.load(Ordering::Relaxed);
-                            if next != app.status || bin_full != app.recycle_bin_full {
-                                app.status = next;
-                                app.recycle_bin_full = bin_full;
-                                app.relayout_and_render(false);
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            });
-            LRESULT(0)
-        }
-        WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE | WM_APPBAR_NOTIFY => {
-            APP_CELL.with(|cell| {
-                if let Ok(mut guard) = cell.try_borrow_mut()
-                    && let Some(app) = guard.as_mut()
-                {
-                    if let Some(mon) = primary_monitor() {
-                        app.monitor = mon;
-                    }
-                    app.status = read_system_status(app.config.clock_24h);
-                    app.apply_shell_integrations();
-                    app.relayout_and_render(true);
-                }
-            });
-            LRESULT(0)
-        }
+        WM_NCHITTEST => hit_test_message(hwnd, lparam),
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION => {
             if wparam.0 != 0 {
-                APP_CELL.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(app) = guard.as_mut()
-                    {
-                        app.shutdown();
-                    }
-                });
+                with_app(DockApp::shutdown);
             }
             LRESULT(0)
         }

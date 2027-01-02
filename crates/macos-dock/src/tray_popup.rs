@@ -23,6 +23,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES,
     D2D1_ROUNDED_RECT, D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget,
+    ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
@@ -158,6 +159,249 @@ fn draw_icon_bitmap(
     Ok(())
 }
 
+fn create_render_target(
+    factory: &ID2D1Factory,
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+) -> Option<ID2D1HwndRenderTarget> {
+    let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        ..Default::default()
+    };
+    let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+        hwnd,
+        pixelSize: D2D_SIZE_U {
+            width: width.max(1),
+            height: height.max(1),
+        },
+        presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+    };
+    unsafe { factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) }.ok()
+}
+
+struct PopupColors {
+    bg: D2D1_COLOR_F,
+    border: D2D1_COLOR_F,
+    hover_bg: D2D1_COLOR_F,
+    div_col: D2D1_COLOR_F,
+    text_col: D2D1_COLOR_F,
+    muted_col: D2D1_COLOR_F,
+}
+
+fn popup_colors(light_theme: bool) -> PopupColors {
+    let bg = if light_theme {
+        d2d_rgba(0.965, 0.970, 0.985, 1.0)
+    } else {
+        d2d_rgba(0.135, 0.145, 0.170, 1.0)
+    };
+    let border = if light_theme {
+        d2d_rgba(0.0, 0.0, 0.0, 0.14)
+    } else {
+        d2d_rgba(1.0, 1.0, 1.0, 0.16)
+    };
+    let hover_bg = if light_theme {
+        d2d_rgba(0.0, 0.0, 0.0, 0.09)
+    } else {
+        d2d_rgba(1.0, 1.0, 1.0, 0.14)
+    };
+    let div_col = if light_theme {
+        d2d_rgba(0.0, 0.0, 0.0, 0.10)
+    } else {
+        d2d_rgba(1.0, 1.0, 1.0, 0.11)
+    };
+    let text_col = if light_theme {
+        d2d_rgba(0.10, 0.11, 0.14, 0.94)
+    } else {
+        d2d_rgba(0.94, 0.96, 0.99, 0.94)
+    };
+    let muted_col = if light_theme {
+        d2d_rgba(0.28, 0.30, 0.36, 0.78)
+    } else {
+        d2d_rgba(0.75, 0.79, 0.86, 0.75)
+    };
+    PopupColors {
+        bg,
+        border,
+        hover_bg,
+        div_col,
+        text_col,
+        muted_col,
+    }
+}
+
+fn draw_popup(
+    rt: &ID2D1HwndRenderTarget,
+    dwrite: &IDWriteFactory,
+    st: &PopupState,
+    colors: &PopupColors,
+) -> windows::core::Result<()> {
+    let s = st.scale;
+    let w = st.width as f32;
+    let h = st.height as f32;
+    unsafe {
+        let border_b = rt.CreateSolidColorBrush(&colors.border, None)?;
+        let hover_b = rt.CreateSolidColorBrush(&colors.hover_bg, None)?;
+        let div_b = rt.CreateSolidColorBrush(&colors.div_col, None)?;
+        let text_b = rt.CreateSolidColorBrush(&colors.text_col, None)?;
+        let muted_b = rt.CreateSolidColorBrush(&colors.muted_col, None)?;
+
+        // Subtle outer frame stroke
+        let frame = D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: 0.5,
+                top: 0.5,
+                right: w - 0.5,
+                bottom: h - 0.5,
+            },
+            radiusX: 8.0 * s,
+            radiusY: 8.0 * s,
+        };
+        rt.DrawRoundedRectangle(&frame, &border_b, 1.0, None);
+
+        // Draw each tray icon tile
+        let badge_fmt = create_text_format(dwrite, 12.0 * s, true)?;
+        for (i, (entry, tile)) in st.entries.iter().zip(&st.tiles).enumerate() {
+            let hovered = st.hovered == Some(i);
+            draw_tile(rt, entry, tile, hovered, s, &badge_fmt, [&hover_b, &text_b]);
+        }
+
+        // Divider line above footer tooltip strip
+        let div_y = st.footer_y - 3.0 * s;
+        rt.DrawLine(
+            Vector2 {
+                X: 10.0 * s,
+                Y: div_y,
+            },
+            Vector2 {
+                X: w - 10.0 * s,
+                Y: div_y,
+            },
+            &div_b,
+            1.0,
+            None,
+        );
+
+        draw_footer(rt, dwrite, st, [&text_b, &muted_b])
+    }
+}
+
+fn draw_tile(
+    rt: &ID2D1HwndRenderTarget,
+    entry: &TrayIconEntry,
+    tile: &RectF,
+    hovered: bool,
+    s: f32,
+    badge_fmt: &IDWriteTextFormat,
+    [hover_b, text_b]: [&ID2D1SolidColorBrush; 2],
+) {
+    let icon_sz = 22.0 * s;
+    unsafe {
+        if hovered {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: D2D_RECT_F {
+                    left: tile.x,
+                    top: tile.y,
+                    right: tile.right(),
+                    bottom: tile.bottom(),
+                },
+                radiusX: 8.0 * s,
+                radiusY: 8.0 * s,
+            };
+            rt.FillRoundedRectangle(&rr, hover_b);
+        }
+
+        let ix = tile.center_x() - icon_sz * 0.5;
+        let iy = tile.center_y() - icon_sz * 0.5;
+        let dest = D2D_RECT_F {
+            left: ix,
+            top: iy,
+            right: ix + icon_sz,
+            bottom: iy + icon_sz,
+        };
+        if let Some(bmp) = &entry.icon {
+            let _ = draw_icon_bitmap(rt, bmp, dest);
+        } else {
+            let rr = D2D1_ROUNDED_RECT {
+                rect: dest,
+                radiusX: 5.0 * s,
+                radiusY: 5.0 * s,
+            };
+            rt.FillRoundedRectangle(&rr, hover_b);
+            let ch: String = entry
+                .tip
+                .trim()
+                .chars()
+                .next()
+                .unwrap_or('•')
+                .to_uppercase()
+                .collect();
+            let wch: Vec<u16> = ch.encode_utf16().collect();
+            rt.DrawText(
+                &wch,
+                badge_fmt,
+                &dest,
+                text_b,
+                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+    }
+}
+
+fn draw_footer(
+    rt: &ID2D1HwndRenderTarget,
+    dwrite: &IDWriteFactory,
+    st: &PopupState,
+    [text_b, muted_b]: [&ID2D1SolidColorBrush; 2],
+) -> windows::core::Result<()> {
+    let s = st.scale;
+    let w = st.width as f32;
+    // Footer label: hovered tray app's tooltip, or short hint
+    let (label, use_muted) = if let Some(idx) = st.hovered
+        && let Some(entry) = st.entries.get(idx)
+    {
+        let first_line = entry.tip.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
+            (format!("Tray App #{}", idx + 1), false)
+        } else if first_line.chars().count() > 30 {
+            (
+                format!("{}…", first_line.chars().take(29).collect::<String>()),
+                false,
+            )
+        } else {
+            (first_line.to_string(), false)
+        }
+    } else {
+        ("Left: Open  •  Right: Menu".to_string(), true)
+    };
+
+    let footer_fmt = create_text_format(dwrite, 11.5 * s, !use_muted)?;
+    let wlabel: Vec<u16> = label.encode_utf16().collect();
+    let frc = D2D_RECT_F {
+        left: 8.0 * s,
+        top: st.footer_y,
+        right: w - 8.0 * s,
+        bottom: st.footer_y + st.footer_h,
+    };
+    unsafe {
+        rt.DrawText(
+            &wlabel,
+            &footer_fmt,
+            &frc,
+            if use_muted { muted_b } else { text_b },
+            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    Ok(())
+}
+
 fn paint_popup(hwnd: HWND, st: &mut PopupState) {
     let Some(factory) = st.d2d_factory.clone() else {
         return;
@@ -167,26 +411,7 @@ fn paint_popup(hwnd: HWND, st: &mut PopupState) {
     };
 
     if st.rt.is_none() {
-        let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
-            pixelFormat: D2D1_PIXEL_FORMAT {
-                format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-            },
-            dpiX: 96.0,
-            dpiY: 96.0,
-            ..Default::default()
-        };
-        let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
-            hwnd,
-            pixelSize: D2D_SIZE_U {
-                width: st.width.max(1),
-                height: st.height.max(1),
-            },
-            presentOptions: D2D1_PRESENT_OPTIONS_NONE,
-        };
-        if let Ok(rt) = unsafe { factory.CreateHwndRenderTarget(&rt_props, &hwnd_props) } {
-            st.rt = Some(rt);
-        }
+        st.rt = create_render_target(&factory, hwnd, st.width, st.height);
     }
 
     let Some(rt) = st.rt.as_ref() else {
@@ -198,174 +423,13 @@ fn paint_popup(hwnd: HWND, st: &mut PopupState) {
     };
     let _ = unsafe { rt.Resize(&size) };
 
-    let s = st.scale;
-    let w = st.width as f32;
-    let h = st.height as f32;
-
-    let bg = if st.light_theme {
-        d2d_rgba(0.965, 0.970, 0.985, 1.0)
-    } else {
-        d2d_rgba(0.135, 0.145, 0.170, 1.0)
-    };
-    let border = if st.light_theme {
-        d2d_rgba(0.0, 0.0, 0.0, 0.14)
-    } else {
-        d2d_rgba(1.0, 1.0, 1.0, 0.16)
-    };
-    let hover_bg = if st.light_theme {
-        d2d_rgba(0.0, 0.0, 0.0, 0.09)
-    } else {
-        d2d_rgba(1.0, 1.0, 1.0, 0.14)
-    };
-    let div_col = if st.light_theme {
-        d2d_rgba(0.0, 0.0, 0.0, 0.10)
-    } else {
-        d2d_rgba(1.0, 1.0, 1.0, 0.11)
-    };
-    let text_col = if st.light_theme {
-        d2d_rgba(0.10, 0.11, 0.14, 0.94)
-    } else {
-        d2d_rgba(0.94, 0.96, 0.99, 0.94)
-    };
-    let muted_col = if st.light_theme {
-        d2d_rgba(0.28, 0.30, 0.36, 0.78)
-    } else {
-        d2d_rgba(0.75, 0.79, 0.86, 0.75)
-    };
+    let colors = popup_colors(st.light_theme);
 
     unsafe {
         rt.BeginDraw();
-        rt.Clear(Some(&bg));
+        rt.Clear(Some(&colors.bg));
 
-        let draw_res: windows::core::Result<()> = (|| {
-            let border_b = rt.CreateSolidColorBrush(&border, None)?;
-            let hover_b = rt.CreateSolidColorBrush(&hover_bg, None)?;
-            let div_b = rt.CreateSolidColorBrush(&div_col, None)?;
-            let text_b = rt.CreateSolidColorBrush(&text_col, None)?;
-            let muted_b = rt.CreateSolidColorBrush(&muted_col, None)?;
-
-            // Subtle outer frame stroke
-            let frame = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.5,
-                    top: 0.5,
-                    right: w - 0.5,
-                    bottom: h - 0.5,
-                },
-                radiusX: 8.0 * s,
-                radiusY: 8.0 * s,
-            };
-            rt.DrawRoundedRectangle(&frame, &border_b, 1.0, None);
-
-            // Draw each tray icon tile
-            let icon_sz = 22.0 * s;
-            let badge_fmt = create_text_format(&dwrite, 12.0 * s, true)?;
-            for (i, (entry, tile)) in st.entries.iter().zip(&st.tiles).enumerate() {
-                if st.hovered == Some(i) {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: tile.x,
-                            top: tile.y,
-                            right: tile.right(),
-                            bottom: tile.bottom(),
-                        },
-                        radiusX: 8.0 * s,
-                        radiusY: 8.0 * s,
-                    };
-                    rt.FillRoundedRectangle(&rr, &hover_b);
-                }
-
-                let ix = tile.center_x() - icon_sz * 0.5;
-                let iy = tile.center_y() - icon_sz * 0.5;
-                let dest = D2D_RECT_F {
-                    left: ix,
-                    top: iy,
-                    right: ix + icon_sz,
-                    bottom: iy + icon_sz,
-                };
-                if let Some(bmp) = &entry.icon {
-                    let _ = draw_icon_bitmap(rt, bmp, dest);
-                } else {
-                    let rr = D2D1_ROUNDED_RECT {
-                        rect: dest,
-                        radiusX: 5.0 * s,
-                        radiusY: 5.0 * s,
-                    };
-                    rt.FillRoundedRectangle(&rr, &hover_b);
-                    let ch: String = entry
-                        .tip
-                        .trim()
-                        .chars()
-                        .next()
-                        .unwrap_or('•')
-                        .to_uppercase()
-                        .collect();
-                    let wch: Vec<u16> = ch.encode_utf16().collect();
-                    rt.DrawText(
-                        &wch,
-                        &badge_fmt,
-                        &dest,
-                        &text_b,
-                        D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                        DWRITE_MEASURING_MODE_NATURAL,
-                    );
-                }
-            }
-
-            // Divider line above footer tooltip strip
-            let div_y = st.footer_y - 3.0 * s;
-            rt.DrawLine(
-                Vector2 {
-                    X: 10.0 * s,
-                    Y: div_y,
-                },
-                Vector2 {
-                    X: w - 10.0 * s,
-                    Y: div_y,
-                },
-                &div_b,
-                1.0,
-                None,
-            );
-
-            // Footer label: hovered tray app's tooltip, or short hint
-            let (label, use_muted) = if let Some(idx) = st.hovered
-                && let Some(entry) = st.entries.get(idx)
-            {
-                let first_line = entry.tip.lines().next().unwrap_or("").trim();
-                if first_line.is_empty() {
-                    (format!("Tray App #{}", idx + 1), false)
-                } else if first_line.chars().count() > 30 {
-                    (
-                        format!("{}…", first_line.chars().take(29).collect::<String>()),
-                        false,
-                    )
-                } else {
-                    (first_line.to_string(), false)
-                }
-            } else {
-                ("Left: Open  •  Right: Menu".to_string(), true)
-            };
-
-            let footer_fmt = create_text_format(&dwrite, 11.5 * s, !use_muted)?;
-            let wlabel: Vec<u16> = label.encode_utf16().collect();
-            let frc = D2D_RECT_F {
-                left: 8.0 * s,
-                top: st.footer_y,
-                right: w - 8.0 * s,
-                bottom: st.footer_y + st.footer_h,
-            };
-            rt.DrawText(
-                &wlabel,
-                &footer_fmt,
-                &frc,
-                if use_muted { &muted_b } else { &text_b },
-                D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
-                DWRITE_MEASURING_MODE_NATURAL,
-            );
-
-            Ok(())
-        })();
+        let draw_res = draw_popup(rt, &dwrite, st, &colors);
         let _ = draw_res;
         if rt.EndDraw(None, None).is_err() {
             // Recreate render target on D2DERR_RECREATE_TARGET
@@ -422,6 +486,98 @@ fn dispatch_tile_click(hwnd: HWND, local_x: i32, local_y: i32, click: TrayClick)
     }
 }
 
+fn on_mouse_move(hwnd: HWND, lparam: LPARAM) {
+    let x = (lparam.0 & 0xFFFF) as i16 as f32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+    let (changed, need_track) = POPUP_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return (false, false);
+        };
+        let Some(st) = guard.as_mut() else {
+            return (false, false);
+        };
+        let need_t = !st.tracking_mouse;
+        st.tracking_mouse = true;
+        let h = hit_tile(&st.tiles, x, y);
+        let diff = h != st.hovered;
+        st.hovered = h;
+        (diff, need_t)
+    });
+    if need_track {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            dwHoverTime: 0,
+        };
+        unsafe {
+            let _ = TrackMouseEvent(&mut tme);
+        }
+    }
+    if changed {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn on_mouse_leave(hwnd: HWND) {
+    let changed = POPUP_STATE.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let Some(st) = guard.as_mut() else {
+            return false;
+        };
+        st.tracking_mouse = false;
+        let diff = st.hovered.is_some();
+        st.hovered = None;
+        diff
+    });
+    if changed {
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        }
+    }
+}
+
+fn lparam_xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+fn dismiss_popup(hwnd: HWND) {
+    POPUP_STATE.with(|cell| {
+        if let Ok(mut guard) = cell.try_borrow_mut()
+            && let Some(st) = guard.as_mut()
+        {
+            st.visible = false;
+            st.hovered = None;
+            st.tracking_mouse = false;
+            st.last_hidden_at = Some(Instant::now());
+        }
+    });
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+    }
+}
+
+fn on_paint(hwnd: HWND) {
+    unsafe {
+        let mut ps = PAINTSTRUCT::default();
+        let _ = BeginPaint(hwnd, &mut ps);
+        POPUP_STATE.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut()
+                && let Some(st) = guard.as_mut()
+            {
+                paint_popup(hwnd, st);
+            }
+        });
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
 unsafe extern "system" fn tray_popup_wndproc(
     hwnd: HWND,
     msg: u32,
@@ -430,134 +586,48 @@ unsafe extern "system" fn tray_popup_wndproc(
 ) -> LRESULT {
     match msg {
         WM_MOUSEMOVE => {
-            let x = (lparam.0 & 0xFFFF) as i16 as f32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            let (changed, need_track) = POPUP_STATE.with(|cell| {
-                let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return (false, false);
-                };
-                let Some(st) = guard.as_mut() else {
-                    return (false, false);
-                };
-                let need_t = !st.tracking_mouse;
-                st.tracking_mouse = true;
-                let h = hit_tile(&st.tiles, x, y);
-                let diff = h != st.hovered;
-                st.hovered = h;
-                (diff, need_t)
-            });
-            if need_track {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                unsafe {
-                    let _ = TrackMouseEvent(&mut tme);
-                }
-            }
-            if changed {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
+            on_mouse_move(hwnd, lparam);
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            let changed = POPUP_STATE.with(|cell| {
-                let Ok(mut guard) = cell.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(st) = guard.as_mut() else {
-                    return false;
-                };
-                st.tracking_mouse = false;
-                let diff = st.hovered.is_some();
-                st.hovered = None;
-                diff
-            });
-            if changed {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            }
+            on_mouse_leave(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = lparam_xy(lparam);
             dispatch_tile_click(hwnd, x, y, TrayClick::LeftClick);
             LRESULT(0)
         }
         WM_LBUTTONDBLCLK => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = lparam_xy(lparam);
             dispatch_tile_click(hwnd, x, y, TrayClick::DoubleClick);
             LRESULT(0)
         }
         WM_RBUTTONUP => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = lparam_xy(lparam);
             dispatch_tile_click(hwnd, x, y, TrayClick::RightClick);
             LRESULT(0)
         }
         WM_MBUTTONUP => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let (x, y) = lparam_xy(lparam);
             dispatch_tile_click(hwnd, x, y, TrayClick::MiddleClick);
             LRESULT(0)
         }
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
-                POPUP_STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(st) = guard.as_mut()
-                    {
-                        st.visible = false;
-                        st.hovered = None;
-                        st.tracking_mouse = false;
-                        st.last_hidden_at = Some(Instant::now());
-                    }
-                });
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
+                dismiss_popup(hwnd);
             }
             LRESULT(0)
         }
         WM_ACTIVATE => {
             if (wparam.0 & 0xFFFF) == 0 {
                 // WA_INACTIVE: clicked outside -> dismiss popup cleanly
-                POPUP_STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(st) = guard.as_mut()
-                    {
-                        st.visible = false;
-                        st.hovered = None;
-                        st.tracking_mouse = false;
-                        st.last_hidden_at = Some(Instant::now());
-                    }
-                });
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
+                dismiss_popup(hwnd);
             }
             LRESULT(0)
         }
         WM_PAINT => {
-            unsafe {
-                let mut ps = PAINTSTRUCT::default();
-                let _ = BeginPaint(hwnd, &mut ps);
-                POPUP_STATE.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut()
-                        && let Some(st) = guard.as_mut()
-                    {
-                        paint_popup(hwnd, st);
-                    }
-                });
-                let _ = EndPaint(hwnd, &ps);
-            }
+            on_paint(hwnd);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
