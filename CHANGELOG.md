@@ -2,7 +2,7 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
-## [Unreleased]
+## [0.1.15] - 2027-01-02
 
 ### Fixed
 - The Islands style on the left or right edge now reserves enough space for its side islands, and auto-hide moves them fully off the screen.

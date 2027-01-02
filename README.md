@@ -11,21 +11,28 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
   - Floating hover captions, live window previews, tray overflow popups, and menus automatically orient inward.
 - **Locked 60 fps GPU Fisheye / Wave Magnification**
   - Native `Windows.UI.Composition` Liquid Glass (`CreateHostBackdropBrush` + `DWMWA_USE_HOSTBACKDROPBRUSH`) with cached `128×128` per-icon GPU `SpriteVisual`s (`~0.5%` idle CPU, `< 1 ms` per animation frame).
-  - Smooth raised-cosine bell magnification (`Off`, `Subtle 1.38×`, `Full 1.80×`) with outward pop-out lift, critically-damped spring physics, launch bounce animation, drag-to-reorder pinned apps, and drag-and-drop `.exe`/`.lnk` pinning.
+  - Smooth raised-cosine bell magnification (`Off`, `Subtle 1.38×`, `Full 1.80×`) with outward pop-out lift, critically-damped spring physics, and launch bounce animation.
+  - Icons shrink to fit when the dock is full, so they never cover the tray.
+- **Drag to Reorder & Pin**
+  - **Drag** an app icon to change its order; the new order is saved. Drop an open, unpinned app between the pinned apps to pin it there.
+  - **Drop** an `.exe` or `.lnk` file on the dock to pin it, or right-click an open app and choose **Keep in Dock (Pin)**.
+- **App Menus with Jump Lists**
+  - Right-click an app to open its pinned and recent files or run its tasks from the Windows Jump List.
+  - The same menu opens a new window, shows the file location, moves or unpins the icon, and closes one or all windows.
 - **True Cross-Process Click-Through (`SetWindowRgn`)**
   - Tight kernel-level window region wraps only the visible glass pill(s), active magnified icon bulge, and hover caption—so browser tabs (`×`), window controls (`— ☐ ×`), and every underlying app stay 100% hoverable and clickable.
   - Auto-hide truly hides the overlay window (`SW_HIDE`) when collapsed until the cursor hits the screen edge.
 - **Switchable Layouts**
   - **Unified Single Pill (macOS style)** — one continuous frosted glass pill containing Start/Search, Apps & Places, and System Tray/Clock.
   - **3 Floating Islands** — Left (Start + Search), Middle (Apps + Downloads + Recycle Bin), Right (System Tray + Volume/Network + Clock/Date + Settings).
-- **Full System Tray, Clickable Icon-Grid Overflow & Controls**
+- **Full System Tray with Selectable Icons & Overflow Grid**
   - The `Shell_TrayWnd` proxy displays background tray apps and forwards supported, validated messages to the Windows copy of Explorer.
-  - Right-click the dock and open **Tray Icons** to choose which icons show in the dock; the others go under the chevron.
-  - Clicking the tray overflow chevron (`∨`) opens a rounded Direct2D **icon grid popup** with live app tooltips: **left-click** to open, **double-click** for default action, **right-click** for the app's native context menu.
+  - **Choose your tray icons:** right-click the dock, open **Tray Icons** and select the icons that show in the dock. The others go under the overflow chevron (`∨`), and your choice is saved.
+  - Click the chevron to open a rounded Direct2D **icon grid popup** with live app tooltips: **left-click** to open, **double-click** for default action, **right-click** for the app's native context menu.
   - Click Speaker or Network for Quick Settings, or Clock & Date for notifications and the calendar. These panels, Start and Search open on the local PC even when Remote Desktop has focus.
   - Live volume and mute indicator (**scroll wheel** adjusts volume, middle-click mutes), Network status, Downloads, and live empty/full Recycle Bin.
 - **Live DWM Window Hover Previews & DPI-Aware Settings**
-  - Hardware-composited live window thumbnails (`DwmRegisterThumbnail`) with click-to-focus and close (`×`).
+  - Hardware-composited live window thumbnails (`DwmRegisterThumbnail`) with click-to-focus and close (`×`), also for windows that run as administrator, such as Task Manager.
   - Native DPI-scaled Settings window with instant live updates for edge, style, magnification, icon size, edge gap, corner radius, auto-hide, fullscreen hide, and startup.
 - **Crash-Safe Windows 11 Taskbar Replacement + Watchdog Guard**
   - Hides `Shell_TrayWnd` and `Shell_SecondaryTrayWnd` without DLL injection or elevation, reserves your active edge via Win32 `SHAppBarMessage`, and automatically switches `SearchboxTaskbarMode` while hidden so Windows 11 Search (`Win+S`) keeps its full top input field.
@@ -35,10 +42,10 @@ A lightweight, native Rust macOS-style Liquid Glass dock and crash-safe Windows 
 
 Download the latest release from [GitHub Releases](https://github.com/Fudnut/macOS-dock/releases/latest) or [build it locally](#building-from-source).
 
-- **Windows Installer (`macOS-dock-0.1.14-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
-- **Portable ZIP (`macOS-dock-0.1.14-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
+- **Windows Installer (`macOS-dock-0.1.15-x64.msi`)** — Per-user WiX installer (no admin prompt needed). Installs to `%LOCALAPPDATA%\Programs\macOS-dock`, adds Start Menu (`macOS Dock` + `Restore Windows Taskbar`) & Desktop shortcuts, registers in **Settings → Apps**, launches on finish, and restores the Windows taskbar if uninstalled.
+- **Portable ZIP (`macOS-dock-0.1.15-windows-x64.zip`)** — Extract anywhere and run `macos-dock.exe` directly, or double-click `Install-macOS-Dock.cmd` (`Uninstall-macOS-Dock.cmd` and `Restore-Windows-Taskbar.cmd` included).
 
-> **The v0.1.14 packages are unsigned.** Compare the MSI or ZIP's SHA-256 hash with `SHA256SUMS.txt` from this release. A matching hash confirms file integrity against that list but cannot verify the publisher. If you need publisher verification, leave Windows protection enabled and build from reviewed source.
+> **The v0.1.15 packages are unsigned.** Compare the MSI or ZIP's SHA-256 hash with `SHA256SUMS.txt` from this release. A matching hash confirms file integrity against that list but cannot verify the publisher. If you need publisher verification, leave Windows protection enabled and build from reviewed source.
 
 If the dock cannot read or validate an existing `config.toml`, it leaves the file unchanged and exits with a warning. Correct the file or move it aside to start with defaults.
 
@@ -46,6 +53,7 @@ If the dock cannot read or validate an existing `config.toml`, it leaves the fil
 
 See [CHANGELOG.md](CHANGELOG.md) for the full history.
 
+- **v0.1.15** — The dock now reserves its screen space reliably on all four edges, other apps can reserve space beside it, and many smaller fixes for tray icons, auto-hide and menus.
 - **v0.1.14** — The dock now starts on PCs that do not have the Microsoft Visual C++ runtime (`VCRUNTIME140.dll`).
 - **v0.1.13** — Drag dock apps to change their order, choose which tray icons show in the dock, and close Task Manager from its preview.
 - **v0.1.12** — Icons on a full dock now shrink to fit beside the tray, the tray popup opens again after Alt+F4, and the Settings window keeps its background.
@@ -74,10 +82,10 @@ cargo build --release --workspace
 .\target\release\macos-dock.exe
 
 # Build signed release packages in dist\
-.\packaging\build-release.ps1 -Version 0.1.14 -CertificateThumbprint $env:DOCK_SIGNING_THUMBPRINT
+.\packaging\build-release.ps1 -Version 0.1.15 -CertificateThumbprint $env:DOCK_SIGNING_THUMBPRINT
 
 # For local testing only, build unsigned packages in dist\unsigned\
-.\packaging\build-release.ps1 -Version 0.1.14 -AllowUnsigned
+.\packaging\build-release.ps1 -Version 0.1.15 -AllowUnsigned
 ```
 
 Packaging requires WiX v5 and `WixToolset.UI.wixext`. For releases, set `DOCK_SIGNING_THUMBPRINT` to the thumbprint of a code-signing certificate with a private key in `Cert:\CurrentUser\My`. The script uses Windows SDK SignTool to sign, timestamp and verify both executables, the portable setup script and the MSI before publishing them to the output folder.
