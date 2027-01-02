@@ -2,6 +2,16 @@
 
 All notable changes to **macOS-dock for Windows 11** are documented in this file.
 
+## [0.1.12] - 2027-01-02
+
+### Fixed
+- Icons on a full dock now shrink to fit, so they do not cover the tray. This applies to all four edges and both styles.
+- Alt+F4 on the tray popup now hides it, so that you can open it again.
+- The Settings window keeps its background when you open it more than once.
+
+### Changed
+- The code now passes stricter Rust checks, which `check.ps1` runs together with the tests. This does not change how the dock works.
+
 ## [0.1.11] - 2027-01-01
 
 ### Fixed
